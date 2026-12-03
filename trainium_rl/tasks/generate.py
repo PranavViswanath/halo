@@ -11,9 +11,9 @@ from trainium_rl.tasks.families import FAMILIES, VARIANT_TABLES, instantiate, np
 
 SEED_RANGES = {"train": (0, 10**8), "dev": (10**8, 2 * 10**8), "eval": (2 * 10**8, 3 * 10**8)}
 TOL = {"float32": 1e-4, "bfloat16": 3e-2}  # fp32 kernels reach ~1e-7; 1e-4 blocks a silent bf16 downgrade (~3e-3)
-# value regimes: (scale, offset, negate). offset 20 catches a softmax that skips max subtraction.
+# value regimes: (scale, offset, negate). offset 100 overflows exp in fp32/bf16 (past ~88) unless the max is subtracted.
 REGIMES = {"randn": (1.0, 0.0, False), "large": (8.0, 0.0, False), "small": (1e-2, 0.0, False),
-           "negated": (1.0, 0.0, True), "offset": (1.0, 20.0, False)}
+           "negated": (1.0, 0.0, True), "offset": (1.0, 100.0, False)}
 FAMILY_REGIMES = {"act_unary": ("randn", "large", "small", "negated"),
                   "softmax": ("randn", "large", "negated", "offset")}
 DEFAULT_REGIMES = ("randn", "large", "small", "negated")

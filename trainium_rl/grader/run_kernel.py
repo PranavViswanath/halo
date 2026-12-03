@@ -48,6 +48,7 @@ def run(req: dict) -> dict:
     from nki.compiler.frontend import TracerFrontend
     from nki.compiler.ncc_driver import CompileOptions
 
+    simulate = nki.simulate  # bound before model code runs: module-level code cannot swap it
     task = req["task"]
     res: dict = {"stage": "load", "cases": []}
     try:
@@ -62,7 +63,7 @@ def run(req: dict) -> dict:
         t0 = time.time()
         entry = {"name": case["name"], "shape": case["dims"]}
         try:
-            out = nki.simulate(kernel)(*[a.copy() for a in args])
+            out = simulate(kernel)(*[a.copy() for a in args])
             entry["relerr"] = _relerr(out, ref)
             entry["ok"] = entry["relerr"] <= task["tol"]
         except BaseException as e:  # noqa: BLE001
@@ -86,8 +87,10 @@ def run(req: dict) -> dict:
                                                              artifacts_dir=tempfile.mkdtemp(prefix="nkic_"),
                                                              emit_predicted_latency=True),
                                  enable_cache=False)
-            res["compiled"] = True
             res["pred_ns"] = bir.total_time_ns
+            res["compiled"] = bool(bir.total_time_ns and bir.total_time_ns > 0)
+            if not res["compiled"]:
+                res["compile_error"] = f"compiler predicted {bir.total_time_ns} ns: the kernel does no work"
             res["util"] = {k: round(v, 1) for k, v in (bir.estimated_utilization or {}).items()}
             res["sbuf_bytes"] = bir.sb_scratch_sizes
             res["psum_bytes"] = bir.psum_scratch_sizes
