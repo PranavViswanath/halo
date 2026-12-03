@@ -171,7 +171,7 @@ def kernel(x):
         nisa.dma_copy(dst=out[i * 128:(i + 1) * 128, 0:N], src=ot)
     return out
 """,
-    sample_dims=lambda rng: {"M": _rows(rng), "N": 128 * int(rng.integers(1, 17))},
+    sample_dims=lambda rng: {"M": _rows(rng), "N": 128 * int(rng.integers(1, 25))},
     shapes=lambda d: {"x": (d["M"], d["N"])},
     reference=lambda x: np.exp(x - x.max(-1, keepdims=True))
     / np.exp(x - x.max(-1, keepdims=True)).sum(-1, keepdims=True),
@@ -212,7 +212,7 @@ def kernel(x, g):
         nisa.dma_copy(dst=out[i * 128:(i + 1) * 128, 0:N], src=ot)
     return out
 """,
-    sample_dims=lambda rng: {"M": _rows(rng), "N": 128 * int(rng.integers(1, 17))},
+    sample_dims=lambda rng: {"M": _rows(rng), "N": 128 * int(rng.integers(1, 25))},
     shapes=lambda d: {"x": (d["M"], d["N"]), "g": (d["N"],)},
     reference=lambda x, g: x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6) * g,
     work=lambda d: (0.0, 4 * d["M"] * d["N"], 2 * d["M"] * d["N"] + d["N"]),

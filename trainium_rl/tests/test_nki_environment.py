@@ -22,7 +22,12 @@ def _call(name: str, kernel: str, i: int = 0) -> dict:
 @pytest.fixture(scope="module")
 def env_and_row():
     env = build_environment("nki_kernel", EnvironmentConfig(environment_type="nki_kernel").to_env_config())
-    row = next(r for r in build_rows("dev", 12, "optimize") if r["family"] == "ew_binary")
+    # More than one 128-row tile, so a kernel that handles only the first tile is wrong on the visible case.
+    row = next(
+        r
+        for r in build_rows("dev", 60, "optimize")
+        if r["family"] == "ew_binary" and json.loads(r["answer"])["cases"][0]["dims"]["M"] > 128
+    )
     return env, row
 
 

@@ -1,9 +1,16 @@
-"""Seeded task generator. `generate(seed, n)` returns JSON-serializable tasks; `build_case` turns a task case into
-kernel inputs and the float64 reference. Train and eval draw from disjoint seed ranges (see SEED_RANGES).
+"""Seeded task generator. `generate(split, n)` returns JSON-serializable tasks; `build_case` turns a task case into
+kernel inputs and the float64 reference.
+
+Splits are disjoint by construction, not only by seed: a task's key (family, variant, dtype, visible shape) hashes to a
+bucket and each split draws only from its own SPLIT_BUCKETS, so no train prompt equals a dev or eval prompt. Within a
+split every key appears once. The smallest family (softmax) has 256 keys: about 25 per held-out split.
 
 A task carries a visible case (shown to the model, used by the `run` tool) and hidden cases (other shapes of the
 same family and other value regimes) that only grading sees.
 """
+
+import hashlib
+import json
 
 import numpy as np
 
@@ -25,6 +32,8 @@ FAMILY_REGIMES = {
 }
 DEFAULT_REGIMES = ("randn", "large", "small", "negated")
 N_HIDDEN_SHAPES = 2
+N_BUCKETS = 100
+SPLIT_BUCKETS = {"dev": frozenset(range(10)), "eval": frozenset(range(10, 20)), "train": frozenset(range(20, 100))}
 
 
 def _task(rng: np.random.Generator, family_name: str, uid: str) -> dict:
@@ -57,10 +66,33 @@ def _task(rng: np.random.Generator, family_name: str, uid: str) -> dict:
     }
 
 
-def generate(seed: int, n: int, families: list[str] | None = None) -> list[dict]:
+def task_key(task: dict) -> str:
+    """What the model is shown: two tasks with one key render the same prompt."""
+    return json.dumps([task["family"], task["variant"], task["dtype"], task["cases"][0]["dims"]], sort_keys=True)
+
+
+def task_bucket(task: dict) -> int:
+    return int(hashlib.sha256(task_key(task).encode()).hexdigest()[:8], 16) % N_BUCKETS
+
+
+def generate(split: str, n: int, families: list[str] | None = None) -> list[dict]:
+    """``n`` tasks of ``split`` with distinct keys, families in rotation; raises if a family runs out of keys."""
     names = families or sorted(FAMILIES)
+    seed = SEED_RANGES[split][0]
     rng = np.random.default_rng(seed)
-    return [_task(rng, names[i % len(names)], f"s{seed}-{i}") for i in range(n)]
+    buckets = SPLIT_BUCKETS[split]
+    tasks, seen = [], set()
+    for i in range(n):
+        for _ in range(10_000):
+            task = _task(rng, names[i % len(names)], f"{split}-{i}")
+            key = task_key(task)
+            if task_bucket(task) in buckets and key not in seen:
+                break
+        else:
+            raise ValueError(f"family {names[i % len(names)]!r} has no unused {split} key left after {i} tasks")
+        seen.add(key)
+        tasks.append(task)
+    return tasks
 
 
 def build_case(task: dict, case: dict) -> tuple[list[np.ndarray], np.ndarray]:

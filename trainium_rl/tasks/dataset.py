@@ -47,7 +47,7 @@ def build_rows(split: str, n: int, mode: str) -> list[dict]:
             "mode": mode,
             "task_id": t["id"],
         }
-        for t in generate(SEED_RANGES[split][0], n)
+        for t in generate(split, n)
     ]
 
 
