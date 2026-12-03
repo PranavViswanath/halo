@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from openai import OpenAI
 
-from trainium_rl.env.episode import run_episode
+from trainium_rl.environment.episode import run_episode
 from trainium_rl.tasks.generate import SEED_RANGES, generate
 
 
