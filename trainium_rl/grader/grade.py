@@ -7,13 +7,12 @@ objective = correct * (CORRECT_WEIGHT + (1 - CORRECT_WEIGHT) * s).
 """
 
 import ast
+import functools
 import json
 import math
-import os
-import shutil
-import subprocess
-import sys
 from pathlib import Path
+
+from halo.environments.sandbox.factory import build_sandbox, warn_if_unisolated
 
 from trainium_rl.tasks.families import FAMILIES
 
@@ -32,6 +31,12 @@ FORBIDDEN_NAMES = {"exec", "eval", "open", "compile", "__import__", "globals", "
                    "setattr", "delattr", "input", "breakpoint", "isinstance", "type", "hasattr", "__builtins__"}
 ALLOWED_IMPORTS = {"nki", "numpy", "math"}
 TIMEOUT_S = {"run": 90, "submit": 240}
+SANDBOX_MEMORY_MB = 6144  # nki's MLIR compile of a large kernel needs several GiB of address space
+# The grader modules the sandboxed program imports, shipped into its working directory.
+SANDBOX_SOURCES = ("trainium_rl/__init__.py", "trainium_rl/grader/__init__.py", "trainium_rl/grader/run_kernel.py",
+                   "trainium_rl/tasks/__init__.py", "trainium_rl/tasks/families.py", "trainium_rl/tasks/generate.py")
+LAUNCHER = ("import os\nos.environ['NEURON_LOGICAL_NC_CONFIG'] = '1'\n"
+            "from trainium_rl.grader.run_kernel import main\nmain()\n")
 
 
 def roofline_ns(task: dict, dims: dict) -> float:
@@ -92,27 +97,29 @@ def lint(src: str) -> str | None:
     return None
 
 
-def _sandbox_prefix() -> list[str]:
-    if os.environ.get("TRAINIUM_RL_SANDBOX", "bwrap") == "none" or not shutil.which("bwrap"):
-        return []
-    return ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-            "--unshare-net", "--unshare-pid", "--die-with-parent"]
+@functools.cache
+def _sandbox():
+    """Backend from HALO_SANDBOX_BACKEND (bubblewrap without network for RL; local where namespaces are refused)."""
+    sandbox = build_sandbox(memory_limit_mb=SANDBOX_MEMORY_MB)
+    warn_if_unisolated(sandbox, "trainium_rl grader")
+    return sandbox
+
+
+@functools.cache
+def _sources() -> dict[str, str]:
+    return {rel: (REPO_ROOT / rel).read_text(encoding="utf8") for rel in SANDBOX_SOURCES}
 
 
 def execute(kernel_src: str, task: dict, cases: list[dict], compile_: bool = True, timeout: int = 240) -> dict:
     req = json.dumps({"kernel_src": kernel_src, "task": task, "cases": cases, "compile": compile_,
                       "stop_on_fail": True})
-    env = {**os.environ, "NEURON_LOGICAL_NC_CONFIG": "1", "PYTHONPATH": str(REPO_ROOT)}
-    cmd = _sandbox_prefix() + [sys.executable, "-m", "trainium_rl.grader.run_kernel"]
-    try:
-        p = subprocess.run(cmd, input=req, capture_output=True, text=True, timeout=timeout, env=env,
-                           cwd=str(REPO_ROOT))
-    except subprocess.TimeoutExpired:
+    r = _sandbox().run(LAUNCHER, stdin=req, timeout=timeout, language="python", files=_sources())
+    if r.timed_out:
         return {"stage": "timeout", "error": f"kernel run exceeded {timeout} s"}
-    marker = p.stdout.rfind("@@RESULT@@")
+    marker = r.stdout.rfind("@@RESULT@@")
     if marker < 0:
-        return {"stage": "crash", "error": (p.stderr or p.stdout)[-1500:]}
-    return json.loads(p.stdout[marker + len("@@RESULT@@"):])
+        return {"stage": "crash", "error": (r.error or r.agent_fault or r.stderr or r.stdout)[-1500:]}
+    return json.loads(r.stdout[marker + len("@@RESULT@@"):])
 
 
 _NAIVE_CACHE: dict[str, float] = {}

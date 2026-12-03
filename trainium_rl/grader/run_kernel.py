@@ -102,10 +102,14 @@ def run(req: dict) -> dict:
     return res
 
 
-if __name__ == "__main__":
+def main() -> None:
     request = json.loads(sys.stdin.read())
     try:
         result = run(request)
     except BaseException:  # noqa: BLE001 - the harness itself failed: report, never hang
         result = {"stage": "harness", "error": traceback.format_exc()[-MAX_MSG:]}
     sys.stdout.write("\n@@RESULT@@" + json.dumps(result) + "\n")
+
+
+if __name__ == "__main__":
+    main()
