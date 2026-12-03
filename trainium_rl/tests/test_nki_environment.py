@@ -1,6 +1,7 @@
 """The nki_kernel environment end to end on CPU: a correct naive kernel scores the 0.6 floor, a wrong one 0, a
 never-submitted episode 0, and the episode ends at the submission. Needs nki (run in the halo-nki image)."""
 
+import asyncio
 import json
 
 import pytest
@@ -60,6 +61,19 @@ def test_text_turn_does_not_end_the_episode(env_and_row):
     step = env.step(ids, ["I think the kernel is done."], [{}])[0]
     assert not step.done
     assert "Only a kernel sent with" in step.trajectory.messages[-1].content
+
+
+def test_async_path_ends_on_submission(env_and_row):
+    env, row = env_and_row
+    template = json.loads(row["answer"])["template"]
+
+    async def episode():
+        ids, _ = await env.reset_async([row["prompt"]], [{"answer": row["answer"]}])
+        return (await env.step_async(ids, [""], [{"tool_calls": [_call(SUBMIT_TOOL, template)]}]))[0]
+
+    step = asyncio.run(episode())
+    assert step.done
+    assert step.trajectory.total_reward == pytest.approx(0.6)
 
 
 if __name__ == "__main__":

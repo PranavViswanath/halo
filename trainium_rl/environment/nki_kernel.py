@@ -10,7 +10,7 @@ from halo.config_validation import require_finite, require_int
 from halo.environments.episodes.episode_keys import ANSWER_KEY, COMPLETED_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Message, StepOutcome, Trajectory
-from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
+from halo.environments.protocols.native_tool_use import AsyncNativeToolUseEnvironment
 from halo.environments.registry import register_environment
 from halo.environments.tools.accounting import MAGNITUDE_WHY
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolParameter
@@ -53,8 +53,10 @@ def format_feedback(r: dict) -> str:
     return "\n".join(lines)[:MAX_FEEDBACK_CHARS]
 
 
-class NkiKernelEnvironment(NativeToolUseEnvironment):
-    """The dataset's ``answer`` column holds the task JSON from :func:`trainium_rl.tasks.generate.generate`."""
+class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
+    """The dataset's ``answer`` column holds the task JSON from :func:`trainium_rl.tasks.generate.generate`. Async: a
+    grade takes seconds of sandboxed CPU, so its handlers run in threads and episodes grade concurrently, bounded by
+    the sandbox's execution gate."""
 
     DEFAULT_MAX_TURNS = 8
     SHAPING_COMPONENTS = ("submission",)
@@ -167,12 +169,20 @@ class NkiKernelEnvironment(NativeToolUseEnvironment):
             )
         return "submitted: incorrect.\n" + format_feedback(result)
 
-    def _step_single(self, trajectory: Trajectory, action: str, context: dict[str, Any] | None = None) -> StepOutcome:
-        outcome = super()._step_single(trajectory, action, context)
+    @staticmethod
+    def _end_on_submission(outcome: StepOutcome) -> StepOutcome:
         if not outcome.done and "grade" in outcome.trajectory.info:
             outcome.trajectory.info[COMPLETED_KEY] = True
             return outcome._replace(done=True)
         return outcome
+
+    def _step_single(self, trajectory: Trajectory, action: str, context: dict[str, Any] | None = None) -> StepOutcome:
+        return self._end_on_submission(super()._step_single(trajectory, action, context))
+
+    async def _step_single_async(
+        self, trajectory: Trajectory, action: str, context: dict[str, Any] | None = None
+    ) -> StepOutcome:
+        return self._end_on_submission(await super()._step_single_async(trajectory, action, context))
 
     def _finalize_text_response(self, trajectory: Trajectory, action: str, *, last_turn: bool) -> StepOutcome:
         ended = last_turn or trajectory.num_turns >= self.max_turns
