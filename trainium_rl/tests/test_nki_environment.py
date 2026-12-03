@@ -46,6 +46,14 @@ def test_wrong_kernel_scores_zero_and_run_does_not_end(env_and_row):
     assert step.trajectory.total_reward == 0.0
 
 
+def test_each_turns_reasoning_is_kept_for_training_data(env_and_row):
+    env, row = env_and_row
+    template = json.loads(row["answer"])["template"]
+    ids, _ = env.reset([row["prompt"]], [{"answer": row["answer"]}])
+    step = env.step(ids, [""], [{"tool_calls": [_call(SUBMIT_TOOL, template)], "reasoning": "tile rows by 128"}])[0]
+    assert list(step.trajectory.info["reasoning_by_message"].values()) == ["tile rows by 128"]
+
+
 def test_text_turn_does_not_end_the_episode(env_and_row):
     env, row = env_and_row
     ids, _ = env.reset([row["prompt"]], [{"answer": row["answer"]}])

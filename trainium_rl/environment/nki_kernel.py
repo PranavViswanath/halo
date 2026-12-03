@@ -181,6 +181,10 @@ class NkiKernelEnvironment(NativeToolUseEnvironment):
         return StepOutcome(trajectory=trajectory, reward=0.0, done=ended, truncated=ended, info={})
 
     def _grade_episode(self, trajectory: Trajectory, context: dict[str, Any] | None = None) -> EpisodeGrade:
+        # Saved trajectories leave assistant CoT out; the SFT and expert-iteration data need each turn's reasoning.
+        trajectory.info["reasoning_by_message"] = {
+            str(i): m.thinking for i, m in enumerate(trajectory.messages) if m.role == "assistant" and m.thinking
+        }
         g = trajectory.info.get("grade")
         objective = float(g["objective"]) if g else 0.0
         return EpisodeGrade(objective, {"submission": self.submission_reward if g else 0.0})
