@@ -11,7 +11,13 @@ import tempfile
 import time
 import traceback
 
+import nki
 import numpy as np
+from nki.compiler.driver import compile_to_bir
+from nki.compiler.frontend import TracerFrontend
+from nki.compiler.ncc_driver import CompileOptions
+
+from trainium_rl.tasks.generate import build_case
 
 HEADER = "import numpy as np\nimport nki\nimport nki.isa as nisa\nimport nki.language as nl\n"
 MAX_MSG = 1500
@@ -41,13 +47,6 @@ def _relerr(out: np.ndarray, ref: np.ndarray) -> float:
 
 
 def run(req: dict) -> dict:
-    from trainium_rl.tasks.generate import build_case
-
-    import nki
-    from nki.compiler.driver import compile_to_bir
-    from nki.compiler.frontend import TracerFrontend
-    from nki.compiler.ncc_driver import CompileOptions
-
     simulate = nki.simulate  # bound before model code runs: module-level code cannot swap it
     task = req["task"]
     res: dict = {"stage": "load", "cases": []}
@@ -82,11 +81,18 @@ def run(req: dict) -> dict:
         fn = getattr(kernel, "func", kernel)
         try:
             t0 = time.time()
-            bir = compile_to_bir(fn, frontend=TracerFrontend(), inputs=dict(zip(names, args)),
-                                 compile_opts=CompileOptions(target=task.get("target", "trn2"), lnc=1,
-                                                             artifacts_dir=tempfile.mkdtemp(prefix="nkic_"),
-                                                             emit_predicted_latency=True),
-                                 enable_cache=False)
+            bir = compile_to_bir(
+                fn,
+                frontend=TracerFrontend(),
+                inputs=dict(zip(names, args, strict=False)),
+                compile_opts=CompileOptions(
+                    target=task.get("target", "trn2"),
+                    lnc=1,
+                    artifacts_dir=tempfile.mkdtemp(prefix="nkic_"),
+                    emit_predicted_latency=True,
+                ),
+                enable_cache=False,
+            )
             res["pred_ns"] = bir.total_time_ns
             res["compiled"] = bool(bir.total_time_ns and bir.total_time_ns > 0)
             if not res["compiled"]:

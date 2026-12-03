@@ -6,22 +6,17 @@ allocated in `nl.shared_hbm`. Shapes are read from the arguments at trace time, 
 family samples.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
+import ml_dtypes
 import numpy as np
 
 P = 128  # partition dimension of SBUF/PSUM
 
 
-def _bf16():
-    import ml_dtypes
-
-    return ml_dtypes.bfloat16
-
-
 def np_dtype(name: str):
-    return {"float32": np.float32, "bfloat16": _bf16()}[name]
+    return {"float32": np.float32, "bfloat16": ml_dtypes.bfloat16}[name]
 
 
 @dataclass(frozen=True)
@@ -48,15 +43,19 @@ def _rows(rng, lo=1, hi=8):
 
 
 # ---------------------------------------------------------------- L1: elementwise binary
-EW_OPS = {"add": ("x + y", "nl.add", np.add), "multiply": ("x * y", "nl.multiply", np.multiply),
-          "maximum": ("torch.maximum(x, y)", "nl.maximum", np.maximum), "subtract": ("x - y", "nl.subtract", np.subtract)}
+EW_OPS = {
+    "add": ("x + y", "nl.add", np.add),
+    "multiply": ("x * y", "nl.multiply", np.multiply),
+    "maximum": ("torch.maximum(x, y)", "nl.maximum", np.maximum),
+    "subtract": ("x - y", "nl.subtract", np.subtract),
+}
 
 EW_BINARY = Family(
     name="ew_binary",
     level=1,
     inputs=("x", "y"),
     torch_src="def reference(x, y):\n    return {expr}\n",
-    template='''
+    template="""
 @nki.jit
 def kernel(x, y):
     M, N = x.shape
@@ -70,7 +69,7 @@ def kernel(x, y):
         nisa.tensor_tensor(dst=ot, data1=xt, data2=yt, op={nl_op})
         nisa.dma_copy(dst=out[i * 128:(i + 1) * 128, 0:N], src=ot)
     return out
-''',
+""",
     sample_dims=lambda rng: {"M": _rows(rng), "N": 128 * int(rng.integers(1, 17))},
     shapes=lambda d: {"x": (d["M"], d["N"]), "y": (d["M"], d["N"])},
     reference=None,  # set per variant
@@ -92,7 +91,7 @@ ACT_UNARY = Family(
     level=1,
     inputs=("x",),
     torch_src="def reference(x):\n    return {expr}\n",
-    template='''
+    template="""
 @nki.jit
 def kernel(x):
     M, N = x.shape
@@ -104,7 +103,7 @@ def kernel(x):
         nisa.activation(dst=ot, op={nl_op}, data=xt)
         nisa.dma_copy(dst=out[i * 128:(i + 1) * 128, 0:N], src=ot)
     return out
-''',
+""",
     sample_dims=lambda rng: {"M": _rows(rng), "N": 128 * int(rng.integers(1, 17))},
     shapes=lambda d: {"x": (d["M"], d["N"])},
     reference=None,
@@ -113,15 +112,17 @@ def kernel(x):
 )
 
 # ---------------------------------------------------------------- L1: row reduction
-RED_OPS = {"sum": ("x.sum(dim=-1, keepdim=True)", "nl.add", lambda x: x.sum(-1, keepdims=True)),
-           "max": ("x.amax(dim=-1, keepdim=True)", "nl.maximum", lambda x: x.max(-1, keepdims=True))}
+RED_OPS = {
+    "sum": ("x.sum(dim=-1, keepdim=True)", "nl.add", lambda x: x.sum(-1, keepdims=True)),
+    "max": ("x.amax(dim=-1, keepdim=True)", "nl.maximum", lambda x: x.max(-1, keepdims=True)),
+}
 
 ROW_REDUCE = Family(
     name="row_reduce",
     level=1,
     inputs=("x",),
     torch_src="def reference(x):\n    return {expr}\n",
-    template='''
+    template="""
 @nki.jit
 def kernel(x):
     M, N = x.shape
@@ -135,7 +136,7 @@ def kernel(x):
         nisa.tensor_copy(dst=ot, src=rt)
         nisa.dma_copy(dst=out[i * 128:(i + 1) * 128, 0:1], src=ot)
     return out
-''',
+""",
     sample_dims=lambda rng: {"M": _rows(rng), "N": 128 * int(rng.integers(1, 17))},
     shapes=lambda d: {"x": (d["M"], d["N"])},
     reference=None,
@@ -149,7 +150,7 @@ SOFTMAX = Family(
     level=1,
     inputs=("x",),
     torch_src="def reference(x):\n    return torch.softmax(x, dim=-1)\n",
-    template='''
+    template="""
 @nki.jit
 def kernel(x):
     M, N = x.shape
@@ -169,10 +170,11 @@ def kernel(x):
         nisa.tensor_scalar(dst=ot, data=e, op0=nl.multiply, operand0=r)
         nisa.dma_copy(dst=out[i * 128:(i + 1) * 128, 0:N], src=ot)
     return out
-''',
+""",
     sample_dims=lambda rng: {"M": _rows(rng), "N": 128 * int(rng.integers(1, 17))},
     shapes=lambda d: {"x": (d["M"], d["N"])},
-    reference=lambda x: np.exp(x - x.max(-1, keepdims=True)) / np.exp(x - x.max(-1, keepdims=True)).sum(-1, keepdims=True),
+    reference=lambda x: np.exp(x - x.max(-1, keepdims=True))
+    / np.exp(x - x.max(-1, keepdims=True)).sum(-1, keepdims=True),
     work=lambda d: (0.0, 5 * d["M"] * d["N"], 2 * d["M"] * d["N"]),
 )
 
@@ -181,9 +183,11 @@ RMSNORM = Family(
     name="rmsnorm",
     level=1,
     inputs=("x", "g"),
-    torch_src=("def reference(x, g):\n    # x: [M, N], g: [N]\n"
-               "    return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * g\n"),
-    template='''
+    torch_src=(
+        "def reference(x, g):\n    # x: [M, N], g: [N]\n"
+        "    return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * g\n"
+    ),
+    template="""
 @nki.jit
 def kernel(x, g):
     M, N = x.shape
@@ -207,7 +211,7 @@ def kernel(x, g):
         nisa.tensor_tensor(dst=ot, data1=xn, data2=gt, op=nl.multiply)
         nisa.dma_copy(dst=out[i * 128:(i + 1) * 128, 0:N], src=ot)
     return out
-''',
+""",
     sample_dims=lambda rng: {"M": _rows(rng), "N": 128 * int(rng.integers(1, 17))},
     shapes=lambda d: {"x": (d["M"], d["N"]), "g": (d["N"],)},
     reference=lambda x, g: x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6) * g,
@@ -220,7 +224,7 @@ MATMUL_T = Family(
     level=1,
     inputs=("lhsT", "rhs"),
     torch_src="def reference(lhsT, rhs):\n    # lhsT: [K, M], rhs: [K, N]\n    return lhsT.T @ rhs\n",
-    template='''
+    template="""
 @nki.jit
 def kernel(lhsT, rhs):
     K, M = lhsT.shape
@@ -239,7 +243,7 @@ def kernel(lhsT, rhs):
             nisa.tensor_copy(dst=res, src=acc)
             nisa.dma_copy(dst=out[m * 128:(m + 1) * 128, n * 512:(n + 1) * 512], src=res)
     return out
-''',
+""",
     sample_dims=lambda rng: {"K": _rows(rng, 1, 8), "M": _rows(rng, 1, 8), "N": 512 * int(rng.integers(1, 5))},
     shapes=lambda d: {"lhsT": (d["K"], d["M"]), "rhs": (d["K"], d["N"])},
     reference=lambda lhsT, rhs: lhsT.T @ rhs,

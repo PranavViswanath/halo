@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 
 from halo.environments.sandbox.factory import build_sandbox, warn_if_unisolated
-
+from halo.environments.sandbox.results import SandboxInfraError
 from trainium_rl.tasks.families import FAMILIES
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -27,16 +27,40 @@ PEAK = {
     "hbm_bytes_per_s": 2.9e12 / 8,
 }
 DTYPE_BYTES = {"float32": 4, "bfloat16": 2}
-FORBIDDEN_NAMES = {"exec", "eval", "open", "compile", "__import__", "globals", "locals", "vars", "getattr",
-                   "setattr", "delattr", "input", "breakpoint", "isinstance", "type", "hasattr", "__builtins__"}
+FORBIDDEN_NAMES = {
+    "exec",
+    "eval",
+    "open",
+    "compile",
+    "__import__",
+    "globals",
+    "locals",
+    "vars",
+    "getattr",
+    "setattr",
+    "delattr",
+    "input",
+    "breakpoint",
+    "isinstance",
+    "type",
+    "hasattr",
+    "__builtins__",
+}
 ALLOWED_IMPORTS = {"nki", "numpy", "math"}
 TIMEOUT_S = {"run": 90, "submit": 240}
 SANDBOX_MEMORY_MB = 6144  # nki's MLIR compile of a large kernel needs several GiB of address space
 # The grader modules the sandboxed program imports, shipped into its working directory.
-SANDBOX_SOURCES = ("trainium_rl/__init__.py", "trainium_rl/grader/__init__.py", "trainium_rl/grader/run_kernel.py",
-                   "trainium_rl/tasks/__init__.py", "trainium_rl/tasks/families.py", "trainium_rl/tasks/generate.py")
-LAUNCHER = ("import os\nos.environ['NEURON_LOGICAL_NC_CONFIG'] = '1'\n"
-            "from trainium_rl.grader.run_kernel import main\nmain()\n")
+SANDBOX_SOURCES = (
+    "trainium_rl/__init__.py",
+    "trainium_rl/grader/__init__.py",
+    "trainium_rl/grader/run_kernel.py",
+    "trainium_rl/tasks/__init__.py",
+    "trainium_rl/tasks/families.py",
+    "trainium_rl/tasks/generate.py",
+)
+LAUNCHER = (
+    "import os\nos.environ['NEURON_LOGICAL_NC_CONFIG'] = '1'\nfrom trainium_rl.grader.run_kernel import main\nmain()\n"
+)
 
 
 def roofline_ns(task: dict, dims: dict) -> float:
@@ -64,18 +88,28 @@ def lint(src: str) -> str | None:
     if not any(ast.unparse(d).endswith("jit") for d in kernels[0].decorator_list):
         return "`kernel` must be decorated with @nki.jit"
     for stmt in tree.body:
-        if not isinstance(stmt, (ast.Import, ast.ImportFrom, ast.FunctionDef)) and not (
-                isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) for t in stmt.targets)
-                and isinstance(stmt.value, (ast.Constant, ast.Tuple, ast.BinOp, ast.UnaryOp))) and not (
-                isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)):
+        if (
+            not isinstance(stmt, (ast.Import, ast.ImportFrom, ast.FunctionDef))
+            and not (
+                isinstance(stmt, ast.Assign)
+                and all(isinstance(t, ast.Name) for t in stmt.targets)
+                and isinstance(stmt.value, (ast.Constant, ast.Tuple, ast.BinOp, ast.UnaryOp))
+            )
+            and not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))
+        ):
             return "module level may hold only imports, function definitions and constant assignments"
         if isinstance(stmt, ast.Assign) and any(isinstance(n, ast.Call) for n in ast.walk(stmt.value)):
             return "module-level constants may not call functions"
-        if isinstance(stmt, ast.FunctionDef) and any(ast.unparse(d) not in ("nki.jit", "jit")
-                                                     for d in stmt.decorator_list):
+        if isinstance(stmt, ast.FunctionDef) and any(
+            ast.unparse(d) not in ("nki.jit", "jit") for d in stmt.decorator_list
+        ):
             return "the only decorator allowed is @nki.jit"
     for node in ast.walk(tree):
-        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)) and                 not _is_local_store(node):
+        if (
+            isinstance(node, (ast.Attribute, ast.Subscript))
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            and not _is_local_store(node)
+        ):
             return "assigning to an attribute is not allowed"
         if isinstance(node, (ast.Global, ast.Nonlocal)):
             return "global / nonlocal are not allowed"
@@ -111,15 +145,19 @@ def _sources() -> dict[str, str]:
 
 
 def execute(kernel_src: str, task: dict, cases: list[dict], compile_: bool = True, timeout: int = 240) -> dict:
-    req = json.dumps({"kernel_src": kernel_src, "task": task, "cases": cases, "compile": compile_,
-                      "stop_on_fail": True})
+    """Raises SandboxInfraError when the backend, not the kernel, failed, so the episode leaves the GRPO baseline."""
+    req = json.dumps(
+        {"kernel_src": kernel_src, "task": task, "cases": cases, "compile": compile_, "stop_on_fail": True}
+    )
     r = _sandbox().run(LAUNCHER, stdin=req, timeout=timeout, language="python", files=_sources())
+    if r.error:
+        raise SandboxInfraError(f"grader sandbox failed: {r.error}")
     if r.timed_out:
         return {"stage": "timeout", "error": f"kernel run exceeded {timeout} s"}
     marker = r.stdout.rfind("@@RESULT@@")
     if marker < 0:
         return {"stage": "crash", "error": (r.error or r.agent_fault or r.stderr or r.stdout)[-1500:]}
-    return json.loads(r.stdout[marker + len("@@RESULT@@"):])
+    return json.loads(r.stdout[marker + len("@@RESULT@@") :])
 
 
 _NAIVE_CACHE: dict[str, float] = {}

@@ -12,10 +12,17 @@ from trainium_rl.tasks.families import FAMILIES, VARIANT_TABLES, instantiate, np
 SEED_RANGES = {"train": (0, 10**8), "dev": (10**8, 2 * 10**8), "eval": (2 * 10**8, 3 * 10**8)}
 TOL = {"float32": 1e-4, "bfloat16": 3e-2}  # fp32 kernels reach ~1e-7; 1e-4 blocks a silent bf16 downgrade (~3e-3)
 # value regimes: (scale, offset, negate). offset 100 overflows exp in fp32/bf16 (past ~88) unless the max is subtracted.
-REGIMES = {"randn": (1.0, 0.0, False), "large": (8.0, 0.0, False), "small": (1e-2, 0.0, False),
-           "negated": (1.0, 0.0, True), "offset": (1.0, 100.0, False)}
-FAMILY_REGIMES = {"act_unary": ("randn", "large", "small", "negated"),
-                  "softmax": ("randn", "large", "negated", "offset")}
+REGIMES = {
+    "randn": (1.0, 0.0, False),
+    "large": (8.0, 0.0, False),
+    "small": (1e-2, 0.0, False),
+    "negated": (1.0, 0.0, True),
+    "offset": (1.0, 100.0, False),
+}
+FAMILY_REGIMES = {
+    "act_unary": ("randn", "large", "small", "negated"),
+    "softmax": ("randn", "large", "negated", "offset"),
+}
 DEFAULT_REGIMES = ("randn", "large", "small", "negated")
 N_HIDDEN_SHAPES = 2
 
@@ -35,9 +42,19 @@ def _task(rng: np.random.Generator, family_name: str, uid: str) -> dict:
         cases.append({"name": f"hidden_shape{i}", "dims": d, "regime": "randn", "seed": int(rng.integers(2**31))})
     for r in regimes[1:]:
         cases.append({"name": f"hidden_{r}", "dims": dims[0], "regime": r, "seed": int(rng.integers(2**31))})
-    return {"id": uid, "family": family_name, "variant": variant, "level": fam.level, "dtype": dtype,
-            "inputs": list(fam.inputs), "torch_src": torch_src, "template": template, "tol": TOL[dtype],
-            "target": "trn2", "cases": cases}
+    return {
+        "id": uid,
+        "family": family_name,
+        "variant": variant,
+        "level": fam.level,
+        "dtype": dtype,
+        "inputs": list(fam.inputs),
+        "torch_src": torch_src,
+        "template": template,
+        "tol": TOL[dtype],
+        "target": "trn2",
+        "cases": cases,
+    }
 
 
 def generate(seed: int, n: int, families: list[str] | None = None) -> list[dict]:

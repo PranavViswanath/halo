@@ -8,6 +8,18 @@ Write `kernel` for AWS Trainium2 in NKI (Neuron Kernel Interface, nki 0.8). Cont
 - Read shapes from the arguments (`M, N = x.shape`): the kernel is graded on other shapes of the same family
   (every dimension a multiple of 128, matmul N a multiple of 512) and on other value ranges, not only the example.
 - Compute only with nisa / nl operations on tiles. No numpy inside functions, no while loops, no other imports.
+- Every compute instruction reads and writes SBUF or PSUM tiles whose first (partition) dimension is <= 128, never
+  HBM tensors: dma_copy HBM -> SBUF in tiles of at most 128 rows, compute, dma_copy SBUF -> HBM. The skeleton
+  (a copy kernel; replace the middle with the computation):
+      @nki.jit
+      def kernel(x):
+          M, N = x.shape
+          out = nl.ndarray((M, N), dtype=x.dtype, buffer=nl.shared_hbm)
+          for i in nl.affine_range(M // 128):
+              t = nl.ndarray((128, N), dtype=x.dtype, buffer=nl.sbuf)
+              nisa.dma_copy(dst=t, src=x[i * 128:(i + 1) * 128, 0:N])
+              nisa.dma_copy(dst=out[i * 128:(i + 1) * 128, 0:N], src=t)
+          return out
 - Score: 0 unless correct on every hidden case and it compiles. Correct earns 0.6; the rest (up to 1.0) rewards the
   compiler's predicted latency on Trainium2, from the naive version's latency toward the hardware roofline."""
 
