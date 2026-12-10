@@ -1,21 +1,29 @@
-"""NKI kernel-writing environment: the model reads API docs, runs drafts on the task's example (simulator correctness
-plus the compiler's predicted Trainium2 latency) and submits once; the submission is graded on hidden shapes and value
-regimes, and scores 0, or 0.6 to 1.0 by predicted latency from the naive kernel toward the roofline
-(:func:`trainium_rl.grader.grade.score`)."""
+"""NKI kernel-writing environment: the model reads AWS's NKI reference, runs drafts (simulator correctness plus the
+kernel's latency at the production shape on the digital Trainium2) and submits once; the submission is graded on every
+case, and scores log2(baseline time / time) if correct, else a fixed failure value
+(:func:`trainium_rl.grader.grade.score_v2`)."""
 
 import json
+import os
+import time
 from typing import Any
 
 from halo.config_validation import require_finite, require_int
-from halo.environments.episodes.episode_keys import ANSWER_KEY, COMPLETED_KEY, SOLVE_RATE_KEY
+from halo.environments.episodes.episode_keys import (
+    ANSWER_KEY,
+    COMPLETED_KEY,
+    EPISODE_INVALID_KEY,
+    EPISODE_INVALID_REASON_KEY,
+    SOLVE_RATE_KEY,
+)
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Message, StepOutcome, Trajectory
 from halo.environments.protocols.native_tool_use import AsyncNativeToolUseEnvironment
 from halo.environments.registry import register_environment
 from halo.environments.tools.accounting import MAGNITUDE_WHY
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolParameter
-from trainium_rl.environment.api_card import CONTRACT, HARDWARE, SECTIONS, docs
-from trainium_rl.grader.grade import grade
+from trainium_rl.environment.api_card import CONTRACT, HARDWARE, docs, index
+from trainium_rl.grader.grade import R_FAIL, grade
 
 DOCS_TOOL, RUN_TOOL, SUBMIT_TOOL = "docs", "run_kernel", "submit_kernel"
 MAX_FEEDBACK_CHARS = 2000
@@ -23,10 +31,35 @@ MAX_FEEDBACK_CHARS = 2000
 
 def build_system_prompt() -> str:
     return (
-        f"{CONTRACT}\n\n{HARDWARE}\n\nTools: {DOCS_TOOL}(topic) reads an API section; {RUN_TOOL}(kernel) simulates "
-        f"and compiles a draft on the example inputs; {SUBMIT_TOOL}(kernel) submits once and ends the task. "
-        f"Run drafts before submitting."
+        f"{CONTRACT}\n\n{HARDWARE}\n\nTools: {DOCS_TOOL}(topic) returns AWS's full reference for any entry or guide; "
+        f"{RUN_TOOL}(kernel) checks a draft on the visible case and times it at the production shape; "
+        f"{SUBMIT_TOOL}(kernel) submits once and ends the task.\n\n{index()}"
     )
+
+
+ALARM_LEDGER = os.environ.get("HALO_ALARM_LEDGER", os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "runs", "emulator_alarms.jsonl"))
+
+
+def _log_alarm(task: dict, kernel: str, reason: str) -> None:
+    """Every emulator alarm with its kernel: the work list for the next missing law (fix before training)."""
+    os.makedirs(os.path.dirname(ALARM_LEDGER), exist_ok=True)
+    with open(ALARM_LEDGER, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"time": time.time(), "task": task.get("task_id") or task.get("name"), "reason": reason,
+                            "kernel": kernel}) + "\n")
+
+
+def _errs(e) -> str:
+    """one error, or one per output of a tuple-output task"""
+    return "[" + ", ".join(f"{x:.2e}" for x in e) + "]" if isinstance(e, list) else f"{e:.2e}"
+
+
+UNDEFINED_FEEDBACK = {
+    "race": "a race: two accesses to the same memory with no synchronization ordering them",
+    "uninitialized_read": "a read of memory the kernel never wrote",
+    "out_of_bounds": "an access outside the tensor or buffer",
+    "nondeterministic_output": "an output that depends on the hardware random-number state",
+}
 
 
 def format_feedback(r: dict) -> str:
@@ -37,28 +70,50 @@ def format_feedback(r: dict) -> str:
     for c in r.get("cases", []):
         lines.append(
             f"{'PASS' if c.get('ok') else 'FAIL'} shape={c['shape']}"
-            + (f" max_rel_err={c['relerr']:.2e}" if "relerr" in c else "")
+            + (f" max_rel_err={_errs(c['relerr'])}" if "relerr" in c else "")
+            + (f" rms_rel_err={_errs(c['rms'])}" if "rms" in c else "")
             + (f" error: {c['error']}" if c.get("error") else "")
         )
     if r.get("error"):
         lines.append(f"error: {r['error']}")
-    if r.get("compiled"):
+    ub = [k for k in UNDEFINED_FEEDBACK if r.get(k)]
+    if ub:
+        lines += [f"UNDEFINED BEHAVIOUR on the compiled program ({UNDEFINED_FEEDBACK[k]}): {str(r[k])[:400]}" for k in ub]
+        lines.append("A kernel with undefined behaviour scores below every correct kernel.")
+    elif r.get("held_out"):
+        lines.append(f"REJECTED: the compiled program holds an instruction form the Trainium2 compiler never emits "
+                     f"(raw instruction bytes): {str(r['held_out'])[:300]}")
+    elif r.get("chip_mismatch"):
+        lines.append(f"WRONG on the compiled program (Trainium2 result differs from the reference beyond the bound): "
+                     f"{str(r['chip_mismatch'])[:400]}")
+    elif r.get("alarm") or r.get("unscored"):
+        lines.append("latency: not available for this program. The correctness verdicts above stand.")
+    elif r.get("compiled") and "emulate_sec" in r:
         lines.append(
-            f"compiled: predicted latency {r['pred_ns']:.0f} ns"
-            + (f" (naive kernel: {r['naive_ns']:.0f} ns)" if r.get("naive_ns") else "")
-            + f"; engine utilization % {r.get('util')}"
+            f"compiled at the production shape: Trainium2 latency {r['pred_ns'] / 1e3:.1f} us (baseline kernel "
+            f"{r['baseline_ns'] / 1e3:.1f} us: {r['baseline_ns'] / r['pred_ns']:.2f}x)"
+            if r.get("baseline_ns") else f"compiled at the production shape: Trainium2 latency {r['pred_ns'] / 1e3:.1f} us"
         )
+        prof = (r.get("chip") or {}).get("profile") or {}
+        if prof and r.get("pred_ns"):
+            # per-engine busy time (both cores summed) as a share of the kernel time: where the time goes
+            lines.append("engine busy: " + ", ".join(f"{e} {ns / 1e3:.1f} us ({ns / r['pred_ns']:.0%})"
+                                                     for e, ns in sorted(prof.items(), key=lambda kv: -kv[1])))
+        idle = (r.get("chip") or {}).get("dma_idle") or {}
+        if idle:
+            # the 16 DMA engines' idle share while each queue is active (round-robin arbitration, waits for triggers)
+            lines.append("DMA idle while active: " + ", ".join(f"{q} {v:.0%}" for q, v in sorted(idle.items(), key=lambda kv: -kv[1])[:6]))
     elif r.get("compile_error"):
         lines.append(f"compile FAILED: {r['compile_error']}")
     return "\n".join(lines)[:MAX_FEEDBACK_CHARS]
 
 
 class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
-    """The dataset's ``answer`` column holds the task JSON from :func:`trainium_rl.tasks.generate.generate`. Async: a
+    """The dataset's ``answer`` column holds the task JSON from :func:`trainium_rl.tasks.rows_v2.build_rows_v2`. Async: a
     grade takes seconds of sandboxed CPU, so its handlers run in threads and episodes grade concurrently, bounded by
     the sandbox's execution gate."""
 
-    DEFAULT_MAX_TURNS = 8
+    DEFAULT_MAX_TURNS = 16
     SHAPING_COMPONENTS = ("submission",)
     requires_answer = True
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
@@ -89,7 +144,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
         f"is graded: make your next tool call."
     )
 
-    def __init__(self, max_runs: int = 5, submission_reward: float = 0.0, system_prompt: str | None = None, **kwargs):
+    def __init__(self, max_runs: int = 12, submission_reward: float = 0.0, system_prompt: str | None = None, **kwargs):
         if kwargs.get("tool_budgets"):
             raise ValueError(
                 f"{type(self).__name__} sets its tool budgets from max_runs (and one submission); "
@@ -101,20 +156,18 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
         registry.register(
             NativeTool(
                 name=DOCS_TOOL,
-                description=f"Read an NKI API section. Topics: {', '.join(SECTIONS)}.",
-                parameters=[
-                    ToolParameter(
-                        name="topic", type="string", description="one of the listed topics", enum=list(SECTIONS)
-                    )
-                ],
+                description="AWS's NKI reference: any instruction or API in the index (e.g. nc_matmul, dma_copy, "
+                "fori_loop), 'guide' for the architecture and programming guides, '<guide>#<n>' for a section, "
+                "'<topic>@<page>' to continue a long entry.",
+                parameters=[ToolParameter(name="topic", type="string", description="an entry or guide name")],
                 handler=docs,
             )
         )
         registry.register(
             NativeTool(
                 name=RUN_TOOL,
-                description="Simulate a kernel on the example inputs and compile it for Trainium2: returns correctness, "
-                "errors, and the compiler's predicted latency in ns. Does not end the task.",
+                description="Check a kernel with the simulator on the visible case and compile it at the production "
+                "shape: returns correctness, errors, and its latency on the digital Trainium2. Does not end the task.",
                 parameters=[ToolParameter(name="kernel", type="string", description="the full kernel source")],
                 handler=self._run,
             )
@@ -140,7 +193,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
         answer = (context or {}).get(ANSWER_KEY)
         task = json.loads(answer) if isinstance(answer, str) else answer
         if not isinstance(task, dict) or "cases" not in task:
-            raise ValueError(f"{ANSWER_KEY!r} must hold a task from trainium_rl.tasks.generate, got {type(task)}")
+            raise ValueError(f"{ANSWER_KEY!r} must hold a task from trainium_rl.tasks.rows_v2, got {type(task)}")
         traj.info["_task"] = task
         traj.info["family"] = task["family"]
         return traj
@@ -159,13 +212,23 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
         result = grade(self._task(), kernel, mode="submit")
         trajectory.info["grade"] = {
             k: result.get(k)
-            for k in ("correct", "objective", "s", "pct_roofline", "pred_ns", "naive_ns", "roofline_ns", "stage")
+            for k in ("correct", "objective", "speedup", "pred_ns", "baseline_ns", "record_ns", "new_record",
+                      "roofline_ns", "physical_floor_ns", "stage", "alarm", "unscored", "undefined", "failure",
+                      "compiler_crash", "perf_sim_ns")
         }
         trajectory.info["_submitted_code"] = kernel
+        if result.get("audit"):
+            trajectory.info["audit"] = result["audit"]
+        if result.get("unscored"):
+            # the emulator's gap: no learning signal either way; the kernel goes to the alarm ledger to be fixed
+            trajectory.info[EPISODE_INVALID_KEY] = True
+            trajectory.info[EPISODE_INVALID_REASON_KEY] = result["unscored"]
+            _log_alarm(self._task(), kernel, result["unscored"])
+            return "submitted: correct on every hidden case.\n" + format_feedback(result)
         if result["correct"]:
             return (
                 f"submitted: correct on every hidden case; predicted {result['pred_ns']:.0f} ns, "
-                f"{100 * result['pct_roofline']:.1f}% of roofline"
+                + (f"{result['speedup']:.2f}x the baseline kernel" if result.get("speedup") else "")
             )
         return "submitted: incorrect.\n" + format_feedback(result)
 
@@ -196,7 +259,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
             str(i): m.thinking for i, m in enumerate(trajectory.messages) if m.role == "assistant" and m.thinking
         }
         g = trajectory.info.get("grade")
-        objective = float(g["objective"]) if g else 0.0
+        objective = float(g["objective"]) if g else R_FAIL  # no submission: no correct kernel
         return EpisodeGrade(objective, {"submission": self.submission_reward if g else 0.0})
 
     def _final_answer(self, trajectory: Trajectory) -> str | None:
@@ -211,8 +274,9 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
         metrics = super().rollout_metrics(trajectory)
         g = trajectory.info.get("grade") or {}
         metrics[SOLVE_RATE_KEY] = 1.0 if g.get("correct") else 0.0  # the eval's success verdict: correct
-        metrics["outcome/speed_score"] = float(g.get("s") or 0.0)
-        metrics["outcome/pct_roofline"] = float(g.get("pct_roofline") or 0.0)
+        metrics["outcome/log2_speedup"] = float(g["objective"]) if g.get("speedup") else 0.0
+        metrics["outcome/new_record"] = 1.0 if g.get("new_record") else 0.0
+        metrics["outcome/compiler_crash"] = 1.0 if g.get("failure") == "compiler_crash" else 0.0
         metrics["episode/submitted"] = 1.0 if g else 0.0
         metrics["episode/runs"] = float(self._tool_calls_made(trajectory, RUN_TOOL))
         return metrics

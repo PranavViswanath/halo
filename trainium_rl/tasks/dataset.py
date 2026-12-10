@@ -1,7 +1,7 @@
-"""Build the Halo dataset for the nki_kernel environment: one row per task with the model-facing `prompt` and the task
-JSON in `answer` (hidden cases included, which only the environment reads).
+"""Build the Halo dataset for the nki_kernel environment: one row per v2 task with the model-facing `prompt` and the task
+JSON in `answer` (hidden cases and the chip-stamped baselines included, which only the environment reads).
 
-python -m trainium_rl.tasks.dataset --split train --n 2048 --mode write --out <dir>   (writes <dir>/<split>.jsonl)
+python -m trainium_rl.tasks.dataset --split train --out <dir>   (writes <dir>/<split>.jsonl)
 """
 
 import argparse
@@ -10,58 +10,21 @@ import logging
 from pathlib import Path
 
 from halo.log import configure_cli_logging
-from trainium_rl.tasks.families import FAMILIES
-from trainium_rl.tasks.generate import SEED_RANGES, generate
+from trainium_rl.tasks.rows_v2 import PRECOMPUTE, build_rows_v2
 
 logger = logging.getLogger(__name__)
-
-MODES = ("write", "optimize")
-
-
-def build_prompt(task: dict, mode: str) -> str:
-    fam = FAMILIES[task["family"]]
-    shapes = fam.shapes(task["cases"][0]["dims"])
-    sig = ", ".join(f"{n}: {list(shapes[n])} {task['dtype']}" for n in task["inputs"])
-    text = (
-        f"Implement this PyTorch function as an NKI kernel.\n\n```python\n{task['torch_src']}```\n\n"
-        f"Example inputs: {sig}.\n"
-    )
-    if mode == "optimize":
-        text += (
-            "\nThis NKI kernel is correct but slow. Make it faster while keeping it correct on all shapes:\n\n"
-            f"```python\n{task['template'].strip()}\n```\n"
-        )
-    return text
-
-
-def build_rows(split: str, n: int, mode: str) -> list[dict]:
-    if mode not in MODES:
-        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-    return [
-        {
-            "prompt": build_prompt(t, mode),
-            "answer": json.dumps(t),
-            "family": t["family"],
-            "level": t["level"],
-            "dtype": t["dtype"],
-            "mode": mode,
-            "task_id": t["id"],
-        }
-        for t in generate(split, n)
-    ]
 
 
 def main() -> None:
     configure_cli_logging()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--split", required=True, choices=list(SEED_RANGES))
-    ap.add_argument("--n", type=int, required=True)
-    ap.add_argument("--mode", default="write", choices=MODES)
+    ap.add_argument("--split", required=True, choices=("train", "dev", "eval"))
+    ap.add_argument("--precompute", nargs="*", default=[str(PRECOMPUTE)], help="precompute jsonl files (baselines)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    rows = build_rows(a.split, a.n, a.mode)
+    rows = build_rows_v2(a.split, a.precompute)
     with open(out / f"{a.split}.jsonl", "w", encoding="utf8") as f:
         for r in rows:
             f.write(json.dumps(r) + "\n")

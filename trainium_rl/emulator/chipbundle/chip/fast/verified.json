@@ -1,0 +1,22 @@
+{
+ "func.Event": "d4c0ab5e786e34ed14d7cafff87e52c2a2672c0f16330b7bd2107da7c84f3f02",
+ "func.HB": "6e9a90decc93870d188bb4eefcd31cda9d03be2ad3a538b1b755c3143868de3b",
+ "func.Machine": "9b75562be0829bdf2b05a0a34a27317f0ea34474f6827c4a2ae56fe2b582185d",
+ "func.Machine.complete_dma": "daea71588d87ab7e1ad89c7d2fdc75ad79beb92a67663899359d3fdbda8702b0",
+ "func.Machine.issue": "56966cb87e8c17af18706ba5a95d0bcd92e52b6405c68f2091330cb05db617fa",
+ "func.Machine.waits": "b820f9d779a78f31c3238eb607a99f27ec21f5667216734c3d0eca596c54c42b",
+ "func._bytes_index": "ed66378e432a261b37652c4c936a99d06a72e7f119bce77023d96311c41a0c4d",
+ "func._chip_index": "3fc2b3d953dd7fb781d75adbb2dc0f29a8dfcd3ce94dc4df3f70d720d6aa1fae",
+ "func._one": "40d3b0bd744298de3bfbb4834543c6141634deb486c4c6b20efadb0d0395a856",
+ "func._patch_last": "466f7180e849981e29d2a82c7d72b6fe694e58fca3e756bfb49f6fb9c5924379",
+ "func._side_read": "ace5490dc622dd527f631dfff5bc98df5b9eec16f740a79e5e2348165401a65e",
+ "func._side_write": "da86fdade402aff3fd987af700419f771bcd6c3e80f627ce2f160eb6762ac518",
+ "func.ap_offsets": "1b0de0ef9259cbd2e2911a045ac6fc3ba2d7b1f9c731a7fbf9a9fa7da83089e9",
+ "func.enqueue": "206b847cd6038fc6a5dad79f516b4e8be767cbf92639d54181ea6f026cead128",
+ "func.h_02": "02bdb02ce94391945853f9f06bd96613f202505ceba6dc581cfaad1d329a53e4",
+ "func.h_c1": "b78c78476f5b5897c50ef6b500c264e3207ef2d23fe1b2bad1d3533424fe6153",
+ "func.h_d4": "0ddd16688bf56ef8e963691d93229442b3d17cfdc0e6a801d4c66af4da492ed2",
+ "func.run": "a22b5e51001038f16003d9160d8c7053147feee716ec5024649bb00f04d04ec4",
+ "pe.matmul_pass": "80b4d864cd9d99f97e12e2bf3fd9f2e0827af432ee453b1311c0ee0967152145",
+ "timing.executed": "519d926b1280daf11361ec2a582bd425c65b479aafe99507776d7285495ecdc5"
+}

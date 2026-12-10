@@ -1,0 +1,253 @@
+"""The reward's time for one compiled kernel on the digital Trainium2 (the 2zw chip: functional engine + timing engine,
+bundled from halo/emulator into ./chipbundle by tools/bundle_chip.py; MANIFEST.json holds every file's sha256).
+
+chip_time(art_dir, fn, args) -> one of
+  {"ns": float, "chip": {...}}                      the kernel ran: emulated time on the main core, plus the contract
+  {"alarm": reason, "chip": {...}}                  the chip lacks a law (refusal) or a bundle piece: UNSCORED, never 0
+  {"undefined": {key: reason}, "chip": {...}}       the program is undefined on silicon (race / uninitialised read /
+                                                    out-of-bounds / hang): the grader's undefined-behaviour failure
+  {"mismatch": verdict, "chip": {...}}              the compiled program's own outputs fail the grader's judge (check)
+The contract ("chip"): status, brackets touched (every bracket-bearing registry value the run read, with the end used),
+profile (per-engine busy time and the share of time on extrapolated laws / working values), refusals, the bundle id.
+Inputs: the kernel's own arguments (the production case where the grader has it), matched to the NEFF's inputs by the
+kernel parameter names in the NEFF's tensor_map.json.
+"""
+
+import glob
+import hashlib
+import inspect
+import json
+import os
+import sys
+
+import numpy as np
+
+BUNDLE = os.environ.get("HALO_CHIP_BUNDLE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "chipbundle")
+PWP_SERVER = os.path.join(BUNDLE, "tests", "diff", "pwp", "bin", "pwp_server")
+PHASES = 8  # throttle.phase: the PE throttle grid is free-running, so the reward is the mean over 8 evenly spaced phases
+UB_KEYS = {"RACE": "race", "UNINIT_READ": "uninitialized_read", "OOB": "out_of_bounds", "HANG": "race",
+           "PSUM_ACCUMULATE_UNINIT": "uninitialized_read"}
+
+
+def bundle_chip_hash() -> str:
+    """the chip hash the bundle was built at (MANIFEST.json chip_hash), or 'missing'."""
+    try:
+        with open(os.path.join(BUNDLE, "MANIFEST.json"), encoding="utf-8") as fh:
+            return json.load(fh).get("chip_hash") or "unstamped"
+    except (OSError, ValueError):
+        return "missing"
+
+
+def find_bundle_faults() -> list[str]:
+    """every way the bundle on disk differs from its manifest (bytecode caches aside)"""
+    with open(os.path.join(BUNDLE, "MANIFEST.json"), encoding="utf-8") as f:
+        files = json.load(f)["files"]
+    on = {os.path.relpath(os.path.join(d, n), BUNDLE).replace(os.sep, "/") for d, _, ns in os.walk(BUNDLE) for n in ns
+          if "__pycache__" not in d}
+    faults = [f"extra file {x}" for x in sorted(on - set(files) - {"MANIFEST.json"})]
+    faults += [f"missing file {x}" for x in sorted(set(files) - on)]
+    for rel, sha in files.items():
+        if rel in on:
+            with open(os.path.join(BUNDLE, rel), "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() != sha:
+                    faults.append(f"changed file {rel}")
+    return faults
+
+
+def _pwp_tables() -> str | None:
+    """the neuronx-cc pwp tables where the chip's ACT server runs natively: HALO_PWP_TABLES, else the installed package's."""
+    t = os.environ.get("HALO_PWP_TABLES")
+    if t:
+        return t
+    try:
+        import neuronxcc  # noqa: PLC0415 - present only in the compiler image
+    except ImportError:
+        return None
+    p = os.path.join(os.path.dirname(neuronxcc.__file__), "pwp", "pwp_jsons")
+    return p if os.path.isdir(p) else None
+
+
+def _chip():
+    faults = find_bundle_faults()
+    if faults:
+        raise RuntimeError(f"the chip bundle differs from its MANIFEST ({'; '.join(faults[:5])}): rebuild it with tools/bundle_chip.py")
+    if BUNDLE not in sys.path:
+        sys.path.insert(0, BUNDLE)
+    from chip import pwp as PWP  # noqa: PLC0415
+    tables = _pwp_tables()
+    if tables:
+        PWP.TABLES = tables
+    if not os.environ.get("HALO_PWP_LOCAL") and os.path.isfile(PWP_SERVER):
+        # the ACT numerics server runs as a child process beside the chip (its binary ships in the bundle; a checkout can
+        # drop the executable bit, and the jail binds the bundle read-only, so eval/run_eval.sh restores it before)
+        if not os.access(PWP_SERVER, os.X_OK):
+            raise PermissionError(f"{PWP_SERVER} is not executable: chmod +x it (trainium_rl/eval/run_eval.sh does)")
+        os.environ["HALO_PWP_LOCAL"] = PWP_SERVER
+    from chip import frontend as F  # noqa: PLC0415
+    from chip import timing as T  # noqa: PLC0415
+    from chip import version as V  # noqa: PLC0415
+    if V.CHIP_HASH != bundle_chip_hash():
+        raise RuntimeError(f"loaded chip {V.CHIP_HASH[:16]} differs from the bundle manifest {bundle_chip_hash()[:16]}: rebuild the bundle")
+    from chip.fast import timing_bridge as TB  # noqa: PLC0415  (identity-verified fast engine; raises on any fallback)
+    return F, T, TB
+
+
+def _inputs(n, fn, args) -> dict:
+    tm = {}
+    for k, v in n.members.items():
+        if k.endswith("tensor_map.json"):
+            tm.update(json.loads(v))
+    try:
+        names = list(inspect.signature(fn).parameters)
+    except (TypeError, ValueError):
+        names = []
+    byname = dict(zip(names, args))
+    out = {}
+    for var, m in tm.items():
+        if m.get("kind") != "input":
+            continue
+        p = (m.get("kernel_param_name") or var).replace(".must_alias_input", "")
+        if p not in byname:
+            raise KeyError(f"NEFF input {var!r} (kernel parameter {p!r}) has no matching argument among {names}")
+        out[var] = np.ascontiguousarray(byname[p])
+    return out
+
+
+def _held_out(F, n) -> str | None:
+    """the scope rule for raw instruction bytes (a kernel calling inline_asm_bytes; `raw`): a row with an opcode, form or
+    field value never observed from the compiler is rejected with its reason. A kernel without raw bytes is compiler output
+    and is never checked here: the check's observed sets are not complete enough to judge compiler output (979 compiled
+    NEFFs: 79 flagged, every one a stale list, a missing Pool form or a deliberate fault test)."""
+    s = F.scope(n)
+    if s.status == "in":
+        return None
+    c, e, i, op, why = s.reasons[0]
+    return (f"instruction {i} on {c}/{e} (opcode {op:#04x}): {why}" if isinstance(op, int) and op >= 0 else str(why))[:300]
+
+
+def _kernel_outputs(outs: dict):
+    """the NEFF's output tensors in the kernel's return order (output_0, output_1, ...): one array, or a tuple."""
+    keys = sorted((k for k in outs if k.startswith("output_")), key=lambda k: int(k.split("_")[1]))
+    if not keys or len(keys) != len(outs):
+        raise KeyError(f"NEFF outputs {sorted(outs)} are not output_0..output_k")
+    vals = tuple(outs[k] for k in keys)
+    return vals[0] if len(vals) == 1 else vals
+
+
+def chip_time(art_dir: str, fn, args, check=None, raw=False) -> dict:
+    """check: f(kernel outputs) -> {"ok": bool, ...}, the grader's judge on the same inputs. A compiled program whose
+    own outputs fail it returns {"mismatch": verdict}: the kernel is wrong on the hardware whatever the simulator said."""
+    info = {"bundle": bundle_chip_hash()}
+    neffs = sorted(glob.glob(os.path.join(art_dir, "**", "*.neff"), recursive=True))
+    if not neffs:
+        return {"alarm": "no_neff", "chip": info}
+    try:
+        F, T, TB = _chip()
+    except Exception as e:  # noqa: BLE001
+        return {"alarm": f"chip bundle unavailable: {type(e).__name__}: {str(e)[:160]}", "chip": info}
+    nf = next((p for p in neffs if os.path.basename(p) == "kernel.neff"), neffs[0])
+    try:
+        n = F.load(nf)
+        held = _held_out(F, n) if raw else None
+        if held:
+            return {"held_out": held, "chip": info}
+        inputs = _inputs(n, fn, args)
+        T.RUNTIME = None                                   # the pinned runtime's working values
+        # HALO_BRACKETS (sensitivity runs only, never the reward): pin registry brackets to an end, e.g. {"sbuf.dma_compute": "none"}
+        pin = json.loads(os.environ.get("HALO_BRACKETS") or "{}") or None
+        res = TB.predict(n, inputs, brackets=pin, phases=PHASES)
+    except Exception as e:  # noqa: BLE001 - a chip defect is the chip's gap: unscored, logged
+        return {"alarm": f"chip error: {type(e).__name__}: {str(e)[:200]}", "chip": info}
+    info.update(brackets=res.get("brackets_touched") or {}, law_use=res.get("law_use"), working_use=res.get("working_use"),
+                hbm_peak_B_per_ns=res.get("hbm_peak_B_per_ns"), hbm_over_cap_ns=res.get("hbm_over_cap_ns"), phase_totals=res.get("phase_totals"),
+                engine=res.get("engine"), chip_hash=res.get("chip_hash"), corner_totals=res.get("corner_totals"),
+                corner_design=res.get("corner_design"), total_ns_working=res.get("total_ns_working"))
+    if res.get("refused"):
+        r0 = res["refused"][0]
+        status = r0.get("id", "")
+        info["refused"] = res["refused"][:20]
+        if status.startswith("func.") and any(k in status for k in ("HANG", "hang", "STEP_LIMIT")):
+            return {"undefined": {"race": f"hang: {r0.get('reason', '')[:200]}"}, "chip": info}
+        if status == "func.OOB" or "OOB" in str(r0.get("reason", ""))[:40]:
+            return {"undefined": {"out_of_bounds": str(r0.get("reason", ""))[:200]}, "chip": info}
+        return {"alarm": f"no law: {status}: {str(r0.get('reason', ''))[:160]}", "chip": info}
+    ub = {}
+    for e in res.get("events") or []:
+        key = UB_KEYS.get(e.get("kind"))
+        if key and key not in ub:
+            ub[key] = f"{e.get('kind')}: {e.get('reason', '')}"[:200]
+    busy = {}
+    for o in res.get("instances") or []:
+        busy[o["engine"]] = busy.get(o["engine"], 0.0) + (o["end"] - o["x"])
+    # DMA: per queue, the 16 engines' idle share over the queue's active span (first packet start .. last packet end)
+    dq = {}
+    for q, pk in (res.get("dma") or {}).items():
+        if q.endswith("-desc") or not pk: continue
+        name = q.rsplit("-E", 1)[0]
+        d = dq.setdefault(name, [float("inf"), 0.0, 0.0])
+        for s_, e_, _ in pk:
+            d[0] = min(d[0], s_); d[1] = max(d[1], e_); d[2] += e_ - s_
+    dma_idle = {q: round(1 - b_ / (16 * (e_ - s_)), 3) for q, (s_, e_, b_) in dq.items() if e_ > s_}
+    info.update(status="done", profile={k: round(v, 1) for k, v in busy.items()}, dma_idle=dma_idle,
+                events=[e.get("kind") for e in (res.get("events") or [])][:20])
+    if ub:
+        return {"undefined": ub, "chip": info}
+    if res.get("outputs_unknown") and res.get("unknown_kinds") == ["rng"]:
+        # every UNKNOWN came from the hardware PRNG: the output is not a function of the kernel and its inputs on silicon
+        return {"undefined": {"nondeterministic_output": f"PRNG values reach outputs {res['outputs_unknown']}"}, "chip": info}
+    if check is not None and res.get("outputs_unknown"):
+        # an output depends on an instruction whose numerics the chip lacks: the chip's gap, unscored, never a verdict
+        return {"alarm": f"unsourced numerics reach outputs {res['outputs_unknown']}: {res.get('unknowns')}"[:300], "chip": info}
+    if check is not None:
+        try:
+            verdict = check(_kernel_outputs(res.get("outputs") or {}))
+        except Exception as e:  # noqa: BLE001 - a shape / dtype the judge cannot read is the program's failure
+            verdict = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+        info["compiled_check"] = verdict
+        if not verdict.get("ok"):
+            return {"mismatch": verdict, "chip": info}
+    if res.get("total_ns") is None:
+        return {"alarm": "chip returned no total", "chip": info}
+    return {"ns": float(res["total_ns"]), "chip": info}
+
+
+def chip_outputs(art_dir: str, fn, args, check, raw=False) -> dict:
+    """The compiled program's results on one input, functional engine only (no timing): {"ok": verdict} when ``check``
+    passes, else {"mismatch": verdict} / {"undefined": ...} / {"alarm": reason}, as chip_time."""
+    info = {"bundle": bundle_chip_hash()}
+    neffs = sorted(glob.glob(os.path.join(art_dir, "**", "*.neff"), recursive=True))
+    if not neffs:
+        return {"alarm": "no_neff", "chip": info}
+    try:
+        F, T, TB = _chip()
+        nf = next((p for p in neffs if os.path.basename(p) == "kernel.neff"), neffs[0])
+        n = F.load(nf)
+        held = _held_out(F, n) if raw else None
+        if held:
+            return {"held_out": held, "chip": info}
+        m = TB.executed(n, _inputs(n, fn, args), False)
+    except Exception as e:  # noqa: BLE001 - a refusal or chip defect: the same classes as chip_time's
+        reason = f"{type(e).__name__}: {str(e)[:200]}"
+        if any(k in reason for k in ("HANG", "hang", "STEP_LIMIT")):
+            return {"undefined": {"race": f"hang: {reason}"}, "chip": info}
+        if "OOB" in reason:
+            return {"undefined": {"out_of_bounds": reason}, "chip": info}
+        return {"alarm": f"chip error: {reason}", "chip": info}
+    ub = {}
+    for e in m.events:
+        key = UB_KEYS.get(e.kind)
+        if key and key not in ub:
+            ub[key] = f"{e.kind}: {getattr(e, 'reason', '')}"[:200]
+    if ub:
+        return {"undefined": ub, "chip": info}
+    unknown = sorted(n for n, v in m.hbm.items() if v.type == "output" and v.u.any())
+    kinds = sorted({u.get("kind", "unsourced") for u in getattr(m, "unknowns", [])})
+    if unknown and kinds == ["rng"]:
+        return {"undefined": {"nondeterministic_output": f"PRNG values reach outputs {unknown}"}, "chip": info}
+    if unknown:
+        return {"alarm": f"unsourced numerics reach outputs {unknown}: {list(getattr(m, 'unknowns', []))[:3]}"[:300], "chip": info}
+    try:
+        verdict = check(_kernel_outputs(m.outputs(check=False)))
+    except Exception as e:  # noqa: BLE001
+        verdict = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+    return {"ok": verdict, "chip": info} if verdict.get("ok") else {"mismatch": verdict, "chip": info}

@@ -1,16 +1,26 @@
-"""The NKI 0.8 reference the model reads: a system-prompt card plus `docs` tool sections. Written from the nki 0.8.0
-stubs (nki/isa/__init__.pyi, nki/language/__init__.pyi) and checked against the simulator and compiler."""
+"""What the model reads about NKI and Trainium2: the contract (only what the compiler, the chip and the grader actually
+require), the hardware (from AWS's Trainium2 architecture guide), an index of every NKI instruction and language API
+generated from AWS's official reference (environment/nki_docs, Apache-2.0), and the `docs` tool, which returns any
+entry or guide section in full. Nothing here steers away from an operation the hardware can run."""
+
+import functools
+import re
+from pathlib import Path
+
+DOCS = Path(__file__).with_name("nki_docs")
+PAGE_CHARS = 9000
 
 CONTRACT = """\
-Write `kernel` for AWS Trainium2 in NKI (Neuron Kernel Interface, nki 0.8). Contract:
+Write `kernel` for AWS Trainium2 in NKI. Contract:
 - One top-level `@nki.jit def kernel(<inputs in the order given>)` returning one tensor allocated with
   `nl.ndarray(shape, dtype, buffer=nl.shared_hbm)`. `nki`, `nki.isa as nisa`, `nki.language as nl` are imported for you.
-- Read shapes from the arguments (`M, N = x.shape`): the kernel is graded on other shapes of the same family
-  (every dimension a multiple of 128, matmul N a multiple of 512) and on other value ranges, not only the example.
-- Compute only with nisa / nl operations on tiles. No numpy inside functions, no while loops, no other imports.
-- Every compute instruction reads and writes SBUF or PSUM tiles whose first (partition) dimension is <= 128, never
-  HBM tensors: dma_copy HBM -> SBUF in tiles of at most 128 rows, compute, dma_copy SBUF -> HBM. The skeleton
-  (a copy kernel; replace the middle with the computation):
+- Read shapes from the arguments (`M, N = x.shape`): the kernel is graded at the production shape and at reduced
+  shapes of the same block, and at other value ranges, not only the example.
+- The chip computes the result: use nisa / nl operations; numpy is allowed only at module level for constants, and the
+  only imports are nki, numpy and math.
+- Where data can live (hardware): compute engines read and write SBUF and PSUM; nc_matmul reads SBUF and writes PSUM;
+  DMA moves data between HBM and SBUF and SBUF to SBUF (dma_copy, dma_transpose, dma_compute which also reduces while
+  moving). A tile's first dimension is the partition dimension, <= 128. Skeleton (a copy kernel):
       @nki.jit
       def kernel(x):
           M, N = x.shape
@@ -20,42 +30,62 @@ Write `kernel` for AWS Trainium2 in NKI (Neuron Kernel Interface, nki 0.8). Cont
               nisa.dma_copy(dst=t, src=x[i * 128:(i + 1) * 128, 0:N])
               nisa.dma_copy(dst=out[i * 128:(i + 1) * 128, 0:N], src=t)
           return out
-- Score: 0 unless correct on every hidden case and it compiles. Correct earns 0.6; the rest (up to 1.0) rewards the
-  compiler's predicted latency on Trainium2, from the naive version's latency toward the hardware roofline."""
+- A kernel that does not compile or is wrong on any case scores below every correct kernel. The task states the
+  correctness bounds and the speed score.
+- Every instruction and data type the compiler accepts for Trainium2 is open to you; its cost is the hardware's."""
 
 HARDWARE = """\
-Trainium2 NeuronCore (one core):
-- Memories: HBM (inputs/outputs, `nl.shared_hbm`) -> SBUF (scratchpad, 128 partitions x ~208 KiB) via DMA;
-  PSUM (2 MiB, 128 partitions x 16 KiB = 8 banks of 2 KiB) holds matmul accumulators. A tile's first dim is the
-  partition dim and must be <= 128. Overflowing SBUF/PSUM fails compilation.
-- Engines run in parallel and are scheduled by data dependencies: Tensor engine (nc_matmul, nc_transpose),
-  Vector engine (tensor_tensor, tensor_scalar, tensor_reduce, tensor_copy), Scalar engine (activation), GpSimd, and
-  DMA queues. Overlap DMA with compute; avoid reloading the same data; keep engines busy.
-- Peak (per core): matmul 79 TFLOPS bf16 / 20 TFLOPS fp32; HBM ~360 GB/s per core. bf16 matmul is 4x fp32.
-- Loops: `nl.affine_range(n)` (iterations independent, can be pipelined), `nl.sequential_range(n)` (carried
-  dependency), `nl.static_range(n)` (fully unrolled at trace time; Python lists of tiles work across it)."""
+Your kernel runs on one Trainium2 logical core = two physical NeuronCores (LNC=2, how trn2 serves a rank). It is
+launched as two programs, one per physical core: nl.program_id(0) is 0 or 1, nl.num_programs(0) is 2; work you do not
+split by program_id runs on both. Each physical core has its own engines, SBUF and PSUM (below); the two share one HBM
+stack (~725 GB/s for the pair: 2.9 TB/s per chip over 4 stacks). Between the two cores: nki.lnc.sendrecv (with or without a reduce) exchanges SBUF tiles
+directly (DMA, or GpSimd's DMA for small tiles), nki.lnc.core_barrier synchronizes, shared HBM is visible to both.
+Each physical NeuronCore (AWS Trainium2 architecture guide):
+- Memories: HBM (one stack shared by the two cores, above) -> SBUF (28 MiB: 128 partitions x 224 KiB; the compiler
+  reserves 16 KiB per partition, leaving just under 208 KiB per partition: one tile larger than that fails to
+  compile; several live tiles that together exceed it compile, but the compiler spills some to HBM, adding DMAs)
+  -> PSUM (2 MiB: 128
+  partitions x 16 KiB, 8 banks of 2 KiB per partition, matmul accumulators, fp32 accumulate). Two instructions on the
+  same PSUM bank run in order; Vector and Scalar access PSUM in parallel on different banks. Vector and GpSimd access
+  SBUF in parallel, except that a Vector instruction reading two SBUF inputs (tensor_tensor, scalar_tensor_tensor,
+  tensor_tensor_scan, select_reduce) or running in performance mode with input and output in SBUF holds the SBUF ports
+  it shares with GpSimd: a GpSimd instruction that touches SBUF then waits for it, and vice versa (a PSUM input uses
+  separate ports). An SBUF/PSUM operand whose inner-most free-dimension stride exceeds 16 bytes streams at half rate.
+- Engines run in parallel, ordered only by data dependencies (semaphores). Clocks: Tensor 2.4 GHz, Vector 0.96 GHz,
+  Scalar and GpSimd 1.2 GHz. Each Vector / Scalar instruction carries a fixed issue cost (about 100 engine cycles for
+  small free sizes) on top of its per-element time, so fewer, larger instructions amortize it.
+  Tensor engine: 128x128 systolic array, 79 TFLOPS bf16/fp16/tf32, 158 fp8, 20 fp32 (dense, per core). nc_matmul: stationary/moving may be
+    different dtypes (fp8 e4m3/e5m2, bf16, fp16, tf32; fp32 only with fp32). fp8 `perf_mode=double_row` doubles the
+    rate. Row/column tiling (`tile_position`, `tile_size` of 32/64/128) runs up to 4 independent matmuls at once.
+    `is_transpose=True` transposes bit-exactly (2x faster for fp32 than a plain fp32 matmul); nc_transpose likewise.
+    Power throttle (dI/dt): the array runs at about half rate until it is kept busy; 'If utilization drops below 50%
+    over any such window (~3 microseconds on Trn2) ... the limit re-engages' (Neuron Explorer glossary), so sustained,
+    dense matmul streams run faster per matmul than sparse ones.
+  Vector engine: elementwise, reductions along the free axes, scans, top-8/match, shuffles, 32x32 transposes;
+    performance mode: tensor_copy / tensor_scalar with input and output in SBUF, BF16/FP16, contiguous inner-most
+    dimension 'could see a 4x throughput lift', other SBUF forms and tensor_tensor on BF16/FP16 2x.
+  Scalar engine: activation functions (exp, gelu, silu, rsqrt, ...) with fused scale/bias and reduce
+    (activation_reduce); copies without fp32 casts. Switching to a function from another table loads that table
+    (about 1.3 us).
+  GpSimd engine: 8 programmable processors: iota, gathers/scatters, cross-partition reductions
+    (tensor_partition_reduce), masks, nonzero/sequence ops, software DMA descriptor generation; each processor has an
+    integrated DMA engine (307 GB/s total).
+  DMA: 16 DMA engines per core. dma_copy picks how descriptors are made (`dge_mode`: none = precomputed, hwdge =
+    hardware DGE on the Sync or Scalar sequencer, swdge = GpSimd) and which engine issues (`engine=`); queues are served round-robin
+  by the 16 engines; each DMA engine serves 8 SBUF partitions, so a transfer over all 128 partitions engages all 16.
+    Throughput rises with bytes per partition and nears peak around 4 KiB per partition; small transfers are dominated
+    by fixed per-transfer costs. Software DGE costs GpSimd about 0.7 us of issue time per transfer; hardware DGE and
+    precomputed descriptors do not use GpSimd. dma_transpose transposes while moving (HBM->SBUF or SBUF->SBUF; SBUF->SBUF
+    up to 50% of DMA throughput).
+- Loops and control flow: nl.affine_range / sequential_range / static_range are resolved when the kernel is traced;
+  nl.fori_loop and nl.while_loop run on the chip with bounds and exit conditions computed at run time
+  (nisa.scalar_load, scalar arithmetic and comparisons); access patterns can take runtime offsets, strides and counts.
+- docs("<name>") returns the full AWS reference for any entry below (e.g. docs("nc_matmul"), docs("fori_loop"));
+  docs("guide") lists the architecture and programming guides and their sections."""
 
 SECTIONS = {
-    "memory": """\
-nl.ndarray(shape, dtype, buffer=nl.sbuf | nl.psum | nl.shared_hbm)  -> uninitialized tensor
-nl.zeros(shape, dtype, buffer=nl.sbuf)
-dtypes: nl.float32, nl.bfloat16, nl.float16, nl.int32 ...; `x.dtype` of an input
-Slicing: t[a:b, c:d] is a view (no copy). Views: t.reshape(shape), t.broadcast(dim, size) (size-1 dim -> size),
-t.permute(dims), t.expand_dim(d), t.squeeze_dim(d), nl.ds(start, size) as an index.
-Example: g of shape [N] broadcast to all 128 partitions: g.reshape((1, N)).broadcast(0, 128)""",
-    "dma": """\
-nisa.dma_copy(dst=, src=)          HBM<->SBUF (either direction), SBUF<->SBUF. Shapes must match.
-nisa.dma_transpose(dst=, src=, axes=None)   transposing copy.
-Bigger, contiguous DMAs are cheaper per byte than many small ones.""",
-    "matmul": """\
-nisa.nc_matmul(dst=psum_tile, stationary=a, moving=b)   dst[M, N] (+)= a.T @ b
-  a (stationary): [K, M] in SBUF, K <= 128 partitions, M <= 128
-  b (moving):     [K, N] in SBUF, K <= 128, N <= 512
-  dst:            [M, N] fp32 in PSUM (one 2 KiB bank holds [128, 512] fp32). Repeated nc_matmul into the same PSUM
-                  tile inside a k loop accumulates; allocate a fresh PSUM tile per output tile.
-Copy PSUM -> SBUF with nisa.tensor_copy(dst=sbuf_tile, src=psum_tile) (casts dtype), then dma_copy to HBM.
-nisa.nc_transpose(dst=, data=)   transpose a tile [P, F] -> [F, P] on the tensor engine (result in PSUM).
-Example tiled matmul out[M,N] = lhsT.T @ rhs (lhsT: [K, M]):
+    "example_matmul": """\
+Tiled matmul out[M,N] = lhsT.T @ rhs (lhsT: [K, M], rhs: [K, N]); a starting point, not a recipe:
     for m in nl.affine_range(M // 128):
         for n in nl.affine_range(N // 512):
             acc = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.psum)
@@ -67,34 +97,104 @@ Example tiled matmul out[M,N] = lhsT.T @ rhs (lhsT: [K, M]):
                 nisa.nc_matmul(dst=acc, stationary=a, moving=b)
             res = nl.ndarray((128, 512), dtype=lhsT.dtype, buffer=nl.sbuf)
             nisa.tensor_copy(dst=res, src=acc)
-            nisa.dma_copy(dst=out[m*128:(m+1)*128, n*512:(n+1)*512], src=res)""",
-    "vector": """\
-nisa.tensor_tensor(dst=, data1=, data2=, op=nl.add | nl.subtract | nl.multiply | nl.maximum | nl.minimum | ...)
-nisa.tensor_scalar(dst=, data=, op0=, operand0=<float or [P,1] tile>, op1=None, operand1=None)
-    applies (data op0 operand0) op1 operand1; a [P,1] operand broadcasts along the free dim (per-row scalar).
-nisa.tensor_reduce(dst=[P,1], op=nl.add | nl.maximum, data=[P,F], axis=1, keepdims=True, negate=False)
-    reduces free axes only (never the partition axis); negate=True stores -result.
-nisa.tensor_copy(dst=, src=)        copy / dtype cast.
-nisa.memset(dst=, value=)
-nisa.reciprocal(dst=, data=)""",
-    "activation": """\
-nisa.activation(dst=, op=, data=, bias=None, scale=1.0)
-    dst = op(data * scale + bias); bias may be a [P,1] tile (per-row). op: nl.exp, nl.tanh, nl.sigmoid, nl.relu,
-    nl.silu, nl.gelu, nl.rsqrt, nl.sqrt, nl.log, nl.square, nl.copy ...
-nisa.activation_reduce(dst=, op=, data=, reduce_op=nl.add, reduce_res=[P,1] tile, bias=None, scale=1.0)
-    same as activation, and also reduces the result along the free dim into reduce_res in the same pass
-    (e.g. exp(x - max) and its row sum in one instruction).""",
-    "tips": """\
-- Fuse: one pass over a tile instead of several (activation_reduce; activation bias/scale; tensor_scalar op0+op1).
-- Hoist loads out of inner loops: load a tile once and reuse it (matmul: keep the stationary/moving tiles in SBUF).
-- Larger free dims per instruction amortize fixed instruction overhead; spread independent work across engines.
-- Accumulate in fp32 (PSUM is fp32); cast once on the way out.
-- Softmax: subtract the row max before exp (inputs can be large).""",
+            nisa.dma_copy(dst=out[m*128:(m+1)*128, n*512:(n+1)*512], src=res)
+nc_matmul: stationary [K<=128, M<=128], moving [K<=128, N<=512], dst [M, N] fp32 in PSUM (one 2 KiB bank holds
+[128, 512] fp32); repeated nc_matmul into one PSUM tile accumulates.""",
+    "compiler_traps": """\
+Constructs the simulator accepts but neuronx-cc 2.29 rejects or crashes on (facts of this compiler, not the chip):
+- tensor_tensor with a [P,1] operand against a wider tile: use tensor_scalar with the [P,1] operand.
+- a tensor_scalar [P,1] tile operand must be float32.
+- an affine_select whose predicate is true on the whole tile, or whose offset depends on an nl.affine_range index
+  (use nl.static_range there); dma_transpose with an inner size that is not a multiple of 16.
+- PSUM is not reachable by DMA: tensor_copy (or activation) PSUM -> SBUF first.""",
 }
+
+_PREFIXES = ("nki.isa.", "nki.language.", "nki.")
+
+
+@functools.cache
+def _api() -> dict[str, str]:
+    """Every '### nki.<...>' entry of the AWS API reference, by full and short name."""
+    out = {}
+    for f in sorted((DOCS / "api").glob("*.md")):
+        parts = re.split(r"(?m)^### (nki\.[A-Za-z0-9_.]+)[^\n]*\n", f.read_text(encoding="utf-8"))
+        for i in range(1, len(parts), 2):
+            full, body = parts[i], parts[i + 1]
+            text = f"{full}\n{body.strip()}"
+            out[full] = text
+            for p in _PREFIXES:
+                if full.startswith(p):
+                    out.setdefault(full[len(p):], text)
+    return out
+
+
+@functools.cache
+def _guides() -> dict[str, list[tuple[str, str]]]:
+    """Each guide split at its '## ' headings: name -> [(heading, text)]."""
+    out = {}
+    for f in sorted((DOCS / "guides").glob("*.md")):
+        parts = re.split(r"(?m)^## ([^\n]+)\n", f.read_text(encoding="utf-8"))
+        secs = [("introduction", parts[0].strip())] + [(parts[i].strip(), parts[i + 1].strip())
+                                                         for i in range(1, len(parts), 2)]
+        out[f.stem] = secs
+    return out
+
+
+def _first_sentence(body: str) -> str:
+    body = re.sub(r"```.*?```", "", body, flags=re.S)
+    for line in body.splitlines()[1:]:
+        s = line.strip()
+        if s and not s.startswith(("`", "*", "#", ">", "|", "-", "{", "!")):
+            return re.split(r"(?<=\.)\s", s)[0][:120]
+    return ""
+
+
+@functools.cache
+def index() -> str:
+    """One line per nisa / nl entry: the full set of operations the hardware offers through NKI."""
+    lines = []
+    for full, text in _api().items():
+        if not full.startswith(("nki.isa.", "nki.language.")):
+            continue
+        eng = re.search(r"\*\*Engine:\*\*\s*([^\n]+)", text)
+        short = full.replace("nki.isa.", "nisa.").replace("nki.language.", "nl.")
+        lines.append(f"{short}" + (f" [{eng.group(1).strip()}]" if eng else "") + f": {_first_sentence(text)}")
+    return "NKI reference index (docs(<name>) for the full entry):\n" + "\n".join(lines)
+
+
+def _page(text: str, page: int, key: str) -> str:
+    chunks = [text[i:i + PAGE_CHARS] for i in range(0, len(text), PAGE_CHARS)] or [""]
+    page = max(1, min(page, len(chunks)))
+    more = f"\n[page {page}/{len(chunks)}; docs(\"{key}@{page + 1}\") continues]" if page < len(chunks) else ""
+    return chunks[page - 1] + more
 
 
 def docs(topic: str) -> str:
-    key = topic.strip().lower()
-    if key in SECTIONS:
-        return SECTIONS[key]
-    return f"unknown topic {topic!r}; topics: {', '.join(SECTIONS)}"
+    """topic: an instruction or API name (nc_matmul, nisa.dma_copy, nl.fori_loop), 'guide', '<guide>' (its sections),
+    '<guide>#<n>' (section n), or a card section (example_matmul, compiler_traps); '@<page>' pages long entries."""
+    key = topic.strip()
+    page = 1
+    if "@" in key:
+        key, _, p = key.rpartition("@")
+        page = int(p) if p.isdigit() else 1
+    k = key.lower()
+    if k in SECTIONS:
+        return SECTIONS[k]
+    api = _api()
+    for cand in (key, key.replace("nisa.", "nki.isa.").replace("nl.", "nki.language."), key.split(".")[-1]):
+        if cand in api:
+            return _page(api[cand], page, key)
+    guides = _guides()
+    if k in ("guide", "guides"):
+        return "Guides (docs('<name>') lists sections): " + ", ".join(guides)
+    name, _, sec = k.partition("#")
+    if name in guides:
+        secs = guides[name]
+        if not sec:
+            return f"{name} sections:\n" + "\n".join(f"  {name}#{i}: {h}" for i, (h, _) in enumerate(secs))
+        if sec.isdigit() and int(sec) < len(secs):
+            h, t = secs[int(sec)]
+            return _page(f"## {h}\n{t}", page, f"{name}#{sec}")
+    near = sorted(n for n in api if k.split(".")[-1] in n.lower())[:12]
+    return (f"no entry {topic!r}" + (f"; close: {', '.join(near)}" if near else "") +
+            "; docs('guide') lists the guides; the index in the system prompt lists every entry")

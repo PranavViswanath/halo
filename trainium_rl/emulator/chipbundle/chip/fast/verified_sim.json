@@ -1,0 +1,4 @@
+{
+ "sim_sha256": "fc2caedd237d699428acf46e5664b1c5a012f791cf49dcf6afa402788f8b7d09",
+ "note": "identity 20 targets, phases 8: l3_swdge.neff, l3b_swdge.neff, l4_balanced.neff, l5_dma_T.neff, gpact_exp.neff, gp_topk_val.neff, gt_2d_P128_N2.neff, hbmT_128x128.neff, dmac_scatter_add.neff, gtT_nb512_bs2.neff, sr_dma_128x64_f32.neff, sr_gpsimd_128x64_f32.neff, ngL_f32_N1200_K40.neff, sw_mm_tile__bfloat16_64_64__full.neff, sw_act__float32_scalar_exp_plain__full.neff, f2-llama4scout_tp8_B4_T1_S4096.neff, b2-gptoss_tp8_B16_S4096__expert.neff, d1-qwen3_32b_tp16_decode_T16__expert.neff, d1-gptoss_tp8_decode_T16.neff, c2-qwen3_30b_ep8_T512__template.neff"
+}
