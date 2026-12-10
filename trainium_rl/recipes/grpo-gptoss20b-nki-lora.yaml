@@ -1,0 +1,140 @@
+# Environmental GRPO: gpt-oss-20b writes Trainium2 NKI kernels (nki_kernel environment), LoRA r=64, no EP, ZeRO-2.
+# Reward: correct x limit / time on the digital Trainium2 (trainium_rl/grader/scoring.py), in [0, 1]; failures 0; grader
+# timeouts and emulator alarms held out. Advantages: MaxRL (reward minus the group mean, over the group mean): invariant to
+# each task's reward scale (starting kernels reach 1-41 % of the limit by family), no std divisor.
+# Derived from examples/grpo/environmental/gptoss/vllm/gptoss-20b-code-contests-lora-ep1.yaml (servers, IS bands, R3).
+# Grader: numba==0.64.0 and the pinned toolchain (trainium_rl/eval/run_eval.sh installs both); the environment refuses
+# to start without them. Launch: 4 train GPUs + 2 vLLM servers TP=2 on the other 4:
+#   CUDA_VISIBLE_DEVICES=4,5,6,7 DIST_NCCL_TIMEOUT_MINUTES=90 torchrun --nproc_per_node=4 \
+#     trainium_rl/rl/train_grpo.py trainium_rl/recipes/grpo-gptoss20b-nki-lora.yaml
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+# reset_sinks=false keeps pretrained sinks frozen to match vLLM; FA4 is the sink-carrying impl. See agent-docs/models/gpt-oss.md.
+attn_implementation: flash_attention_4  # carries the live sinks; on Hopper, whose image has no FA4, pass --attn_implementation=eager
+reset_sinks: false
+# Serve with --chat-template on this same file (VLLM_CHAT_TEMPLATE in the compose file): forced on the
+# trainer alone, the engine stays on the checkpoint's built-in and double-encodes tool-call arguments.
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+# train_on_sampled_tokens (default on) needs the server flag --return-tokens-as-token-ids.
+
+# --- Parallelism (4 train GPUs: pure data-parallel, DP=4, ZeRO-2) ---
+expert_parallel_size: 1            # pure DP; the servers hold the other 4 GPUs
+fsdp_reshard_after_forward: false  # ZeRO-2
+
+# --- LoRA (r=64, all linear layers: attention + MoE experts) ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:               # expert projs peel to native grouped-LoRA (split_expert_lora_targets)
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_up_proj
+- down_proj
+lora_modules_to_save:              # full-trained, not LoRA; the router stays frozen
+- embed_tokens
+- lm_head
+merge_expert_lora_on_save: true    # fold both halves into each save -> servable with no merge step (without it,
+                                   # merge_peft_adapters.py streams the merge); every kept checkpoint holds a
+                                   # gathered full copy beside its resume adapters
+
+# --- Environment ---
+# --- Environment: up to 2 graded drafts (run_kernel) + 1 submission, docs lookups free ---
+environment_type: nki_kernel
+max_turns: 10
+environment_kwargs:
+  max_runs: 2
+  submission_reward: 0.0
+rollout_actor_budget: 128
+max_concurrent_rollouts: 64
+
+# --- vLLM Servers ---
+rollout_server_configs:
+- url: "http://localhost:8000"
+  group_port: 51216
+- url: "http://localhost:8001"
+  group_port: 51217
+rollout_connection_timeout: 180.0
+request_timeout: 1200.0       # per HTTP call = one turn; at least twice the turn cap over the per-sequence decode
+                              # speed at peak concurrency (agent-docs/training-methods/async-grpo/performance.md#sizing-a-run)
+max_retries: 1                # per turn: a failed or timed-out request is re-issued, not the episode;
+                              # (1 + max_retries) x request_timeout must fit inside episode_timeout
+episode_timeout: 3600         # whole-episode deadline in engine-serving time (a weight-sync pause is credited
+                              # back); must stay below the NCCL watchdog (DIST_NCCL_TIMEOUT_MINUTES)
+
+# --- Rollout Generation ---
+rollout_temperature: 1.0     # on-policy; the trainer and the engine's IS reference must score at this temperature
+rollout_top_p: 1.0           # a top-p cut renormalizes uncertain positions, which the geometric band below reads as drift
+rollout_stop_tokens: ["<|call|>"]      # end each turn at the harmony tool-call terminator
+rollout_max_tokens: 16000              # per-turn total; the reasoning may run until only the answer room is left of it
+rollout_max_answer_tokens: 8192      # the most a turn generates past its reasoning cap (never stated to the model): an honest call fits well inside it, a program carrying the reasoning on in its comments is cut at it
+rollout_max_episode_tokens: 64000  # the most an episode may sample over all its turns, reasoning and visible output together, under the 131072 window so the prompt and tool schema fit beside it (never stated to the model; a turn's caps narrow to what is left)
+rollout_reasoning_end_token: "<|end|><|start|>assistant<|channel|>final<|message|>"  # the move into the final channel vLLM's budget forces (openai_gptoss plugin)
+reasoning_floor: 0.0          # no reasoning price or floor: MaxRL refuses them, and the reward is the kernel alone
+
+# --- Prefetch ---
+enable_prefetch: true       # one-step staleness corrected by the sampling-logprob IS ratio
+
+# --- Dataset: 143 train tasks over 27 families (trainium_rl/data/train); dev / eval held out ---
+dataset:
+- trainium_rl/data/train
+
+# --- Sequence Lengths ---
+max_prompt_length: null
+
+# --- GRPO objective: KL-free, bands as the trust region ---
+num_generations: 8
+use_chunked_grpo_logprobs: true # required for gpt-oss (~201k vocab)
+loss_type: dapo
+beta: 0.0                   # KL-free: the IS bands below are the trust region
+num_iterations: 1
+epsilon: 0.2
+# --- IS trust region (vLLM↔trainer ratio; see agent-docs/reference/configuration-reference.md) ---
+# Requires train_on_sampled_tokens + vllm_importance_sampling_correction (trainer raises otherwise).
+isr_geo_band_min: 0.95       # +-0.05 nats above the entropy-dependent numerical floor; on sustained
+isr_geo_band_max: 1.05       #   masking fix the disagreement, never widen the band
+isr_veto_min: 1.0e-4         # any corrected token below this raw ratio masks its whole trajectory
+isr_opsm_delta: 0.05         # masks negative-advantage trajectories with |mean log-ratio| > delta (nats)
+skip_update_masked_frac: 0.4  # skip the optimizer step when > this fraction of corrected trajectories or tokens is masked
+early_stop_on_skipped_updates: true  # end the run once the breaker has skipped every update of early_stop_patience (3) rounds in a row
+scale_rewards_std_floor: 0.0  # no std divisor (MaxRL)
+routing_replay: rollout     # replay vLLM's per-token expert selection; server needs --enable-return-routed-experts
+num_generations_eval: 1
+scale_rewards: none
+use_maxrl: true             # advantage = (r - group mean) / group mean: each task's reward scale cancels
+drop_degenerate_groups: true  # groups alike in reward (the floor aside) would still inflate the DAPO normalizer
+balance_token_mass: true    # failures run longer than solves: cancel each round's net token-weighted push, or entropy climbs
+top_entropy_quantile: 1.0   # train ALL tokens: tool-format tokens need direct reinforcement at beta=0
+mask_truncated_completions: false  # `truncated` = the max_turns or output-budget overflow, or a cut/empty turn past the recovery
+                                   # cap or on the last turn: a real failure worth its negative advantage; a
+                                   # cut turn within the cap is priced and retried in-episode
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1      # one eval trajectory per loss forward; eval_rollout_batch_size sizes the rollout round
+gradient_accumulation_steps: 32 # dp 4 x 32 = 128 episodes/step = 16 tasks x 8; the per-rank value must divide by num_generations
+max_steps: 120              # ~ one night at 64 grading workers (10-15 steps / hour); the cosine horizon matches it
+learning_rate: 3.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 10
+
+# --- Optimization ---
+moe_balancing: none          # bias_update would diverge trainer↔vLLM routing (bias is never synced)
+gradient_checkpointing_kwargs:
+  use_reentrant: true       # a MoE runs reentrant GC (the trainer force-promotes false)
+fp32_grad_reduce: true
+max_grad_norm: 0.05         # Kevin-32B: a tight clip delayed collapse to junk output
+
+# --- Output ---
+output_dir: checkpoints/grpo-oss-20b-nki-lora
+save_steps: 10
+save_total_limit: 6        # archive the eval-peak checkpoint before it rotates out
+
+# --- Eval: the probe and the judged eval run outside the trainer (trainium_rl/eval/run_eval.sh) ---
+eval_strategy: "no"
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: ["wandb"]

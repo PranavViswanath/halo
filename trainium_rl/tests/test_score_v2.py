@@ -59,7 +59,7 @@ def test_every_outcome_is_in_0_1_and_every_failure_below_every_correct_kernel():
     """fail, undefined, timeout, compile error, compiled mismatch, correct (from 1000x slower to at the limit)."""
     fails = [score_v2(TASK, r)["objective"] for r in (
         _res(1e5, correct=False), _res(1e5, race=["x"]), _res(1e5, uninitialized_read=["x"]),
-        _res(1e5, out_of_bounds=["x"]), {"correct": False, "timeout": True}, {"correct": True, "compiled": False},
+        _res(1e5, out_of_bounds=["x"]), {"correct": True, "compiled": False},
         _res(1e5, chip_mismatch={"ok": False}))]
     corrects = [score_v2(TASK, _res(t))["objective"] for t in (P * 1e6, P * 1000, BASE, 2 * P, P)]
     for r in fails + corrects:
@@ -129,3 +129,8 @@ def test_the_alarm_floor_counts_bytes_only():
         for t in f.reduced:
             d = _d(f, t)
             assert physical_floor_s(f, d) == pytest.approx(f.work(d)[1] / HBM_BPS)
+
+
+def test_a_grader_timeout_is_held_out_never_scored():
+    g = score_v2(TASK, {"stage": "timeout", "error": "kernel run exceeded 900 s"})
+    assert g["unscored"].startswith("grader timeout") and g["correct"] is False

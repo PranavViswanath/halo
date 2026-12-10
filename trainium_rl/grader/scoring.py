@@ -138,6 +138,10 @@ def score_v2(task: dict, result: dict, record_ns: float | None = None) -> dict:
     digital chip's gap, never the kernel's: ``unscored``, held out of the update with no gradient either way, logged
     to be investigated. ``record_ns`` is the task's verified record; none yet means the baseline is the record."""
     out = {"correct": False, "objective": R_FAIL, "pct_physical_limit": 0.0, "audit": []}
+    if result.get("stage") == "timeout":
+        # the grader's wall clock, not the kernel's verdict (a hang is caught by the chip as undefined behaviour): held out
+        out["unscored"] = f"grader timeout: {result.get('error', '')}"[:300]
+        return out
     undefined = {k: result[k] for k in UNDEFINED_KEYS if result.get(k)}
     if undefined:
         out.update(undefined=undefined, failure="undefined_behaviour")
