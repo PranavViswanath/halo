@@ -13,7 +13,7 @@ import time
 import neuronxcc
 import nki
 
-from trainium_rl.emulator.chip_reward import bundle_chip_hash, find_bundle_faults
+from trainium_rl.emulator.chip_reward import bundle_chip_hash, find_bundle_faults, verify_chip_runtime
 from trainium_rl.grader.grade import grade
 from trainium_rl.grader.scoring import GPSIMD_AUDIT
 from trainium_rl.tasks.rows_v2 import PRECOMPUTE, load_tasks_v2
@@ -27,6 +27,7 @@ def main() -> int:
     if bad:
         print("TOOLCHAIN MISMATCH:", "; ".join(bad))
         return 1
+    verify_chip_runtime()
     faults = find_bundle_faults()
     with open(GPSIMD_AUDIT, encoding="utf-8") as f:
         audit = json.load(f)

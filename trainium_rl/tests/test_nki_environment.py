@@ -1,13 +1,15 @@
 """The nki_kernel environment end to end on the reward's own path: the task's starting kernel, timed on the bundled chip,
-lands exactly on its stored baseline and scores log2(baseline / time) = 0; a rejected kernel scores R_FAIL; the episode
-ends at the submission. Needs the pinned toolchain (neuronx-cc, nki)."""
+lands exactly on its stored baseline and scores limit / baseline (the fraction of the physical limit); a rejected kernel
+scores R_FAIL = 0; the episode ends at the submission. Needs the pinned toolchain (neuronx-cc, nki)."""
 
 import asyncio
 import json
+import sys
+import types
 
 import pytest
 
-import trainium_rl.environment.nki_kernel  # noqa: F401  registers nki_kernel
+import trainium_rl.environment.nki_kernel as NK  # registers nki_kernel
 from halo.configs.grpo_environmental import EnvironmentConfig
 from halo.environments.registry import build_environment
 from trainium_rl.environment.nki_kernel import RUN_TOOL, SUBMIT_TOOL
@@ -21,10 +23,15 @@ def _call(name: str, kernel: str, i: int = 0) -> dict:
     return {"id": f"c{i}", "type": "function", "function": {"name": name, "arguments": json.dumps({"kernel": kernel})}}
 
 
+def _limit_fraction(task: dict) -> float:
+    """the reward of the starting kernel: max(physical floor, compute floor) / its stored time"""
+    return max(task["physical_floor_ns"], task.get("compute_floor_ns") or 0.0) / task["template_ns"]
+
+
 @pytest.fixture(scope="module")
 def env_and_row():
     env = build_environment("nki_kernel", EnvironmentConfig(environment_type="nki_kernel").to_env_config())
-    # a task whose baseline is its own starting kernel (no timed expert), so submitting the template scores exactly 0
+    # a task whose baseline is its own starting kernel (no timed expert)
     row = next(r for r in build_rows_v2("dev", [str(PRECOMPUTE)])
                if not json.loads(r["answer"]).get("expert_ns") or json.loads(r["answer"]).get("expert_alarm"))
     return env, row
@@ -36,8 +43,11 @@ def test_starting_kernel_lands_on_its_baseline(env_and_row):
     ids, _ = env.reset([row["prompt"]], [{"answer": row["answer"]}])
     step = env.step(ids, [""], [{"tool_calls": [_call(SUBMIT_TOOL, task["template"])]}])[0]
     assert step.done
-    assert step.trajectory.info["grade"]["pred_ns"] == task["template_ns"]  # the chip is deterministic, bit for bit
-    assert step.trajectory.total_reward == 0.0
+    # deterministic per host; across CPUs (baselines stamped on the grading box) the averaged phase and corner sums agree
+    # to the last bits (a 1-ulp difference seen box vs laptop), never more
+    assert step.trajectory.info["grade"]["pred_ns"] == pytest.approx(task["template_ns"], rel=1e-12)
+    assert step.trajectory.total_reward == pytest.approx(_limit_fraction(task))
+    assert 0.0 < step.trajectory.total_reward <= 1.0
 
 
 def test_rejected_kernel_scores_r_fail_and_run_does_not_end(env_and_row):
@@ -76,8 +86,29 @@ def test_async_path_ends_on_submission(env_and_row):
 
     step = asyncio.run(episode())
     assert step.done
-    assert step.trajectory.total_reward == pytest.approx(0.6)
+    assert step.trajectory.total_reward == pytest.approx(_limit_fraction(json.loads(row["answer"])))
 
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_alarm_class_and_count(tmp_path, monkeypatch):
+    """a below-floor time is counted per class and logged: never silent, never a win."""
+    monkeypatch.setattr(NK, "ALARM_LEDGER", str(tmp_path / "alarms.jsonl"))
+    monkeypatch.setattr(NK, "alarm_counts", {})
+    r = "emulator alarm: below_physical_floor (900 < 1000 ns)"
+    assert NK.alarm_class(r) == "below_physical_floor"
+    assert NK.alarm_class("emulator alarm: pe.tiling (missing law)") == "pe.tiling"
+    NK._log_alarm({"task_id": "t"}, "k", r)
+    NK._log_alarm({"task_id": "t"}, "k", r)
+    assert NK.alarm_counts == {"below_physical_floor": 2}
+    assert (tmp_path / "alarms.jsonl").read_text().count('"class": "below_physical_floor"') == 2
+
+
+def test_the_environment_refuses_to_start_without_the_chips_numba(monkeypatch):
+    """the public Halo image's `numba` is the numba-cuda namespace only: every kernel would be a chip error, every
+    episode held out. The environment must refuse to start, never run without a gradient."""
+    monkeypatch.setitem(sys.modules, "numba", types.ModuleType("numba"))
+    with pytest.raises(RuntimeError, match="numba"):
+        build_environment("nki_kernel", EnvironmentConfig(environment_type="nki_kernel").to_env_config())

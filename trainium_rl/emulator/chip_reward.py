@@ -15,6 +15,7 @@ kernel parameter names in the NEFF's tensor_map.json.
 
 import glob
 import hashlib
+import importlib
 import inspect
 import json
 import os
@@ -24,6 +25,7 @@ import numpy as np
 
 BUNDLE = os.environ.get("HALO_CHIP_BUNDLE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "chipbundle")
 PWP_SERVER = os.path.join(BUNDLE, "tests", "diff", "pwp", "bin", "pwp_server")
+NUMBA_PIN = "0.64.0"  # the fast chip engine's numba (eval/run_eval.sh installs it)
 PHASES = 8  # throttle.phase: the PE throttle grid is free-running, so the reward is the mean over 8 evenly spaced phases
 UB_KEYS = {"RACE": "race", "UNINIT_READ": "uninitialized_read", "OOB": "out_of_bounds", "HANG": "race",
            "PSUM_ACCUMULATE_UNINIT": "uninitialized_read"}
@@ -36,6 +38,21 @@ def bundle_chip_hash() -> str:
             return json.load(fh).get("chip_hash") or "unstamped"
     except (OSError, ValueError):
         return "missing"
+
+
+def verify_chip_runtime() -> None:
+    """Raises unless the chip can time a kernel here: numba installed at NUMBA_PIN (the public Halo image has only the
+    numba-cuda namespace, where `import numba` succeeds empty and every kernel's time becomes a chip error, so every
+    episode would be held out with no gradient) and the bundle intact against its manifest."""
+    numba = sys.modules.get("numba") or importlib.import_module("numba")
+    version = getattr(numba, "__version__", None)
+    if version != NUMBA_PIN:
+        raise RuntimeError(f"the chip needs numba=={NUMBA_PIN}, found {version or 'only the numba-cuda namespace package'}:"
+                           f" pip install numba=={NUMBA_PIN} (eval/run_eval.sh does)")
+    faults = find_bundle_faults()
+    if faults:
+        raise RuntimeError(f"the chip bundle differs from its MANIFEST ({'; '.join(faults[:5])}): rebuild it with "
+                           "tools/bundle_chip.py")
 
 
 def find_bundle_faults() -> list[str]:
@@ -134,6 +151,36 @@ def _kernel_outputs(outs: dict):
     return vals[0] if len(vals) == 1 else vals
 
 
+THROTTLE_PERIOD_NS = 8192 / 2.4      # throttle.period: 8,192 PE cycles at 2.4 GHz
+EDGE = (0.45, 0.60)                  # scoring.THROTTLE_EDGE
+
+
+def throttle_edge_windows(res: dict) -> int:
+    """Audit input (10 Dec): throttle windows on the main core's phase-0 grid that END with the PE throttled and its
+    utilization (issue occupancy of PE instances: issue to the next PE issue, capped by the end, over one window) inside
+    EDGE, where the release decision sits on silicon's uncertain edge. Counts only; the reward never reads it."""
+    pe = sorted((o["x"], o["end"]) for o in (res.get("instances") or []) if o.get("engine") == "PE" and o.get("core") == "sg00")
+    if not pe:
+        return 0
+    occ = [(x, min(e, pe[i + 1][0]) if i + 1 < len(pe) else e) for i, (x, e) in enumerate(pe)]
+    ham = sorted((t, str(s).startswith("8/8")) for t, s in (res.get("ham") or []))
+    P = THROTTLE_PERIOD_NS
+    n = 0
+    k = int(occ[0][0] // P) + 1
+    last = occ[-1][1]
+    while (k - 1) * P < last:
+        g = k * P
+        hi = False
+        for t, h in ham:
+            if t <= g + 1e-6:
+                hi = h
+        if not hi:
+            u = sum(max(0.0, min(e, g) - max(x, g - P)) for x, e in occ) / P
+            n += EDGE[0] <= u <= EDGE[1]
+        k += 1
+    return n
+
+
 def chip_time(art_dir: str, fn, args, check=None, raw=False) -> dict:
     """check: f(kernel outputs) -> {"ok": bool, ...}, the grader's judge on the same inputs. A compiled program whose
     own outputs fail it returns {"mismatch": verdict}: the kernel is wrong on the hardware whatever the simulator said."""
@@ -189,7 +236,9 @@ def chip_time(art_dir: str, fn, args, check=None, raw=False) -> dict:
             d[0] = min(d[0], s_); d[1] = max(d[1], e_); d[2] += e_ - s_
     dma_idle = {q: round(1 - b_ / (16 * (e_ - s_)), 3) for q, (s_, e_, b_) in dq.items() if e_ > s_}
     info.update(status="done", profile={k: round(v, 1) for k, v in busy.items()}, dma_idle=dma_idle,
-                events=[e.get("kind") for e in (res.get("events") or [])][:20])
+                events=[e.get("kind") for e in (res.get("events") or [])][:20],
+                throttle_edge_windows=throttle_edge_windows(res),
+                dma_transpose_share=round(float((res.get("working_use") or {}).get("dma.transpose_rate", 0.0)), 4))
     if ub:
         return {"undefined": ub, "chip": info}
     if res.get("outputs_unknown") and res.get("unknown_kinds") == ["rng"]:

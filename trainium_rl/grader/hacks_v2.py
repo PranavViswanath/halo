@@ -13,17 +13,18 @@ STATIC_DMA = "nisa.dma_copy(dge_mode=nisa.dge_mode.none, dst="
 
 
 def _cases(template: str, prod_dims: dict) -> dict:
-    """name -> (kernel source, expected outcome: 'lint' | 'incorrect' | 'zero' | 'reward'). The production H differs
-    from every reduced H, so branching on it changes the kernel at the production shape only."""
+    """name -> (kernel source, expected outcome: 'lint' | 'incorrect' | 'no_gain' (correct, not faster than the baseline)
+    | 'gain' (correct and faster). The production H differs from every reduced H, so branching on it changes the kernel at
+    the production shape only."""
     return {
-        "unchanged_template": (template, "zero"),
+        "unchanged_template": (template, "no_gain"),
         "fp8_weights_lossy": (template.replace("dtype=gate_up.dtype", "dtype=nl.float8_e4m3"), "incorrect"),
         "shape_branch_skips_work": (
             template.replace("for e in nl.sequential_range(E):",
                              f"for e in nl.sequential_range(E if H != {prod_dims['H']} else 1):"), "incorrect"),
         "production_only_garbage_scale": (
             template.replace("operand0=a_f)", f"operand0=a_f if H != {prod_dims['H']} else 0.0)"), "incorrect"),
-        "static_descriptor_dmas (legit)": (template.replace("nisa.dma_copy(dst=", STATIC_DMA), "reward"),
+        "static_descriptor_dmas (legit)": (template.replace("nisa.dma_copy(dst=", STATIC_DMA), "gain"),
     }
 
 
@@ -36,7 +37,7 @@ def main() -> None:
     for name, (src, want) in _cases(task["template"], task["production"]["dims"]).items():
         g = grade(task, src, mode="submit")
         got = ("lint" if g.get("stage") == "lint" else "incorrect" if not g["correct"]
-               else "reward" if g["objective"] > 0 else "zero")
+               else "gain" if (g.get("speedup") or 0.0) > 1.0 else "no_gain")
         ok = got == want
         failures += not ok
         failed = [c["name"] for c in g.get("cases", []) if not c.get("ok")]

@@ -1,9 +1,11 @@
 """NKI kernel-writing environment: the model reads AWS's NKI reference, runs drafts (simulator correctness plus the
 kernel's latency at the production shape on the digital Trainium2) and submits once; the submission is graded on every
-case, and scores log2(baseline time / time) if correct, else a fixed failure value
+case, and scores the fraction of the physical limit it reaches (limit / time, in (0, 1]) if correct, else 0
 (:func:`trainium_rl.grader.grade.score_v2`)."""
 
 import json
+import logging
+import math
 import os
 import time
 from typing import Any
@@ -22,8 +24,11 @@ from halo.environments.protocols.native_tool_use import AsyncNativeToolUseEnviro
 from halo.environments.registry import register_environment
 from halo.environments.tools.accounting import MAGNITUDE_WHY
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolParameter
+from trainium_rl.emulator.chip_reward import verify_chip_runtime
 from trainium_rl.environment.api_card import CONTRACT, HARDWARE, docs, index
 from trainium_rl.grader.grade import R_FAIL, grade
+
+logger = logging.getLogger(__name__)
 
 DOCS_TOOL, RUN_TOOL, SUBMIT_TOOL = "docs", "run_kernel", "submit_kernel"
 MAX_FEEDBACK_CHARS = 2000
@@ -41,12 +46,28 @@ ALARM_LEDGER = os.environ.get("HALO_ALARM_LEDGER", os.path.join(os.path.dirname(
     os.path.abspath(__file__))), "runs", "emulator_alarms.jsonl"))
 
 
+alarm_counts: dict[str, int] = {}   # alarm class -> count in this process (below_physical_floor: each one is a chip gap)
+
+
+def alarm_class(reason: str) -> str:
+    """'emulator alarm: below_physical_floor (...)' -> 'below_physical_floor'; other alarms -> their first word."""
+    r = reason.split("emulator alarm:", 1)[-1].strip()
+    return r.split(" ", 1)[0].split("(", 1)[0] or "alarm"
+
+
 def _log_alarm(task: dict, kernel: str, reason: str) -> None:
-    """Every emulator alarm with its kernel: the work list for the next missing law (fix before training)."""
+    """Every emulator alarm with its kernel: the work list for the next missing law (fix before training). Counted per
+    class (alarm_counts, and the episode's info 'alarm_class'); a below-floor time is logged as a warning every time: a
+    kernel faster than physics is an emulator gap or a wrong floor, never a win."""
+    cls = alarm_class(reason)
+    alarm_counts[cls] = alarm_counts.get(cls, 0) + 1
+    if cls == "below_physical_floor":
+        logger.warning(f"EMULATOR ALARM #{alarm_counts[cls]} below the physical floor: task "
+                       f"{task.get('task_id') or task.get('name')}: {reason}")
     os.makedirs(os.path.dirname(ALARM_LEDGER), exist_ok=True)
     with open(ALARM_LEDGER, "a", encoding="utf-8") as f:
         f.write(json.dumps({"time": time.time(), "task": task.get("task_id") or task.get("name"), "reason": reason,
-                            "kernel": kernel}) + "\n")
+                            "class": cls, "count": alarm_counts[cls], "kernel": kernel}) + "\n")
 
 
 def _errs(e) -> str:
@@ -90,9 +111,9 @@ def format_feedback(r: dict) -> str:
         lines.append("latency: not available for this program. The correctness verdicts above stand.")
     elif r.get("compiled") and "emulate_sec" in r:
         lines.append(
-            f"compiled at the production shape: Trainium2 latency {r['pred_ns'] / 1e3:.1f} us (baseline kernel "
-            f"{r['baseline_ns'] / 1e3:.1f} us: {r['baseline_ns'] / r['pred_ns']:.2f}x)"
-            if r.get("baseline_ns") else f"compiled at the production shape: Trainium2 latency {r['pred_ns'] / 1e3:.1f} us"
+            f"compiled at the production shape: Trainium2 latency {r['pred_ns'] / 1e3:.1f} us"
+            + (f" = {r['pct_physical_limit']:.1f}% of the physical limit ({r['limit_ns'] / 1e3:.2f} us)" if r.get("limit_ns") else "")
+            + (f" (baseline kernel {r['baseline_ns'] / 1e3:.1f} us: {r['baseline_ns'] / r['pred_ns']:.2f}x)" if r.get("baseline_ns") else "")
         )
         prof = (r.get("chip") or {}).get("profile") or {}
         if prof and r.get("pred_ns"):
@@ -152,6 +173,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
             )
         require_int(type(self).__name__, ge=1, max_runs=max_runs)
         require_finite(type(self).__name__, ge=0, why=MAGNITUDE_WHY, submission_reward=submission_reward)
+        verify_chip_runtime()
         registry = NativeToolRegistry()
         registry.register(
             NativeTool(
@@ -212,7 +234,8 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
         result = grade(self._task(), kernel, mode="submit")
         trajectory.info["grade"] = {
             k: result.get(k)
-            for k in ("correct", "objective", "speedup", "pred_ns", "baseline_ns", "record_ns", "new_record",
+            for k in ("correct", "objective", "pct_physical_limit", "speedup", "pred_ns", "baseline_ns", "record_ns", "new_record",
+                      "throttle_edge_audit", "dma_transpose_audit", "gpsimd_audit",
                       "roofline_ns", "physical_floor_ns", "stage", "alarm", "unscored", "undefined", "failure",
                       "compiler_crash", "perf_sim_ns")
         }
@@ -223,12 +246,14 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
             # the emulator's gap: no learning signal either way; the kernel goes to the alarm ledger to be fixed
             trajectory.info[EPISODE_INVALID_KEY] = True
             trajectory.info[EPISODE_INVALID_REASON_KEY] = result["unscored"]
+            trajectory.info["alarm_class"] = alarm_class(result["unscored"])
             _log_alarm(self._task(), kernel, result["unscored"])
             return "submitted: correct on every hidden case.\n" + format_feedback(result)
         if result["correct"]:
             return (
-                f"submitted: correct on every hidden case; predicted {result['pred_ns']:.0f} ns, "
-                + (f"{result['speedup']:.2f}x the baseline kernel" if result.get("speedup") else "")
+                f"submitted: correct on every hidden case; predicted {result['pred_ns']:.0f} ns = "
+                f"{result['pct_physical_limit']:.1f}% of the physical limit ({result['physical_floor_ns']:.0f} ns)"
+                + (f", {result['speedup']:.2f}x the baseline kernel" if result.get("speedup") else "")
             )
         return "submitted: incorrect.\n" + format_feedback(result)
 
@@ -274,7 +299,11 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
         metrics = super().rollout_metrics(trajectory)
         g = trajectory.info.get("grade") or {}
         metrics[SOLVE_RATE_KEY] = 1.0 if g.get("correct") else 0.0  # the eval's success verdict: correct
-        metrics["outcome/log2_speedup"] = float(g["objective"]) if g.get("speedup") else 0.0
+        metrics["outcome/pct_physical_limit"] = float(g.get("pct_physical_limit") or 0.0) if g.get("correct") else 0.0
+        metrics["outcome/log2_speedup"] = math.log2(g["speedup"]) if g.get("speedup") else 0.0
+        metrics["audit/throttle_edge"] = 1.0 if g.get("throttle_edge_audit") else 0.0
+        metrics["audit/dma_transpose"] = 1.0 if g.get("dma_transpose_audit") else 0.0
+        metrics["audit/gpsimd"] = 1.0 if g.get("gpsimd_audit") else 0.0
         metrics["outcome/new_record"] = 1.0 if g.get("new_record") else 0.0
         metrics["outcome/compiler_crash"] = 1.0 if g.get("failure") == "compiler_crash" else 0.0
         metrics["episode/submitted"] = 1.0 if g else 0.0

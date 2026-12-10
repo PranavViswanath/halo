@@ -1,10 +1,9 @@
-"""The halo-free half of the grader: the G0 lint, the v2 reward from a run_kernel result (score_v2) and the v2 grading
+"""The halo-free half of the grader: the G0 lint, the v2 reward from a run_kernel result (score_v2: correct x floor / time) and the v2 grading
 flow over any executor (grade_v2), importable without torch so a host that has only the NKI toolchain (expert
 iteration, family validation) grades exactly as the environment does."""
 
 import ast
 import json
-import math
 import os
 
 from trainium_rl.emulator.chip_reward import bundle_chip_hash
@@ -31,16 +30,22 @@ FORBIDDEN_NAMES = {
 }
 ALLOWED_IMPORTS = {"nki", "numpy", "math"}
 TIMEOUT_V2_S = {"run": 300, "submit": 900}  # compile at production shape <= 60 s; production simulate <= ~5 min
-# Reward: R = clip(log2(t_baseline / t), R_MIN, .) for a correct, clean kernel, every doubling worth the same. Below:
-# R_MIN (a 512x slowdown); above: the physical floor (t below it is an emulator alarm, unscored), so R <=
-# log2(t_baseline / floor) by physics, never by a human cap. Anything else (incorrect on the simulator or on the compiled
-# program, uncompiled, lint, timeout, a race, an uninitialized read, an out-of-bounds access) gets R_FAIL < R_MIN: every
-# incorrect kernel scores below every correct one. No shaping terms. Group advantages: TRLOO.
-R_MIN = -9.0
-R_FAIL = -10.0
+# Reward (10 Dec): R = correct x limit / t, the fraction of the physical limit the kernel reaches on the digital Trainium2.
+# limit = max(physical floor: the bytes at HBM bandwidth, compute floor: the FLOPs at the fastest TensorE + engine rates,
+# Strassen-discounted), held at 1 if a cheaper algorithm beats the FLOP part (audited); a correct kernel scores in
+# (0, 1], so every failure (incorrect on the simulator or on the compiled program, uncompiled, lint, timeout, a race, an
+# uninitialized read, an out-of-bounds access, no submission) scores R_FAIL = 0, below every correct kernel. A time below
+# the floor is an emulator alarm: held out (unscored), counted, never a reward. Nothing human in it: no baseline, cap,
+# record bonus or shaping; the baseline and the task's record are kept for reporting and the candidate audit only.
+# Halo's EpisodeGrade takes objectives in [0, 1]; group advantages: TRLOO.
+R_FAIL = 0.0
 LARGE_SPEEDUP = 2.0  # speedup over the baseline kernel at which a submission is audited even when it is not a record
-# Extra credit per doubling past the task's verified record: an OPEN CHOICE (the reviewer asked for "a bonus").
-RECORD_BONUS = 1.0
+# The two places the chip is least certain (10 Dec sign-off): a rewarded kernel is flagged for audit (the reward is unchanged)
+# when its PE runs throttled windows at utilization 0.45-0.6 (throttle.release: the release edge sits there and silicon's
+# rule is a bracket in the next chip version), or when DMA-transpose pricing (dma.transpose_rate, a bracket) carries more
+# than DMA_TRANSPOSE_AUDIT of its time.
+THROTTLE_EDGE = (0.45, 0.60)
+DMA_TRANSPOSE_AUDIT = 0.2
 UNDEFINED_KEYS = ("race", "uninitialized_read", "out_of_bounds", "nondeterministic_output")
 # GpSimd compute is priced by brackets transferred from NeuronCore-v2 (no trn2 source states its rate): a kernel that puts more
 # of its engine time on GpSimd than any baseline or expert kernel did is flagged for audit (threshold from the lock baselines)
@@ -132,7 +137,7 @@ def score_v2(task: dict, result: dict, record_ns: float | None = None) -> dict:
     """The reward for one submission. An emulator alarm (a missing law, or a time below the physical floor) is the
     digital chip's gap, never the kernel's: ``unscored``, held out of the update with no gradient either way, logged
     to be investigated. ``record_ns`` is the task's verified record; none yet means the baseline is the record."""
-    out = {"correct": False, "objective": R_FAIL, "audit": []}
+    out = {"correct": False, "objective": R_FAIL, "pct_physical_limit": 0.0, "audit": []}
     undefined = {k: result[k] for k in UNDEFINED_KEYS if result.get(k)}
     if undefined:
         out.update(undefined=undefined, failure="undefined_behaviour")
@@ -158,22 +163,25 @@ def score_v2(task: dict, result: dict, record_ns: float | None = None) -> dict:
         out.update(correct=True, unscored=f"emulator alarm: {result['alarm']}")
         return out
     t, P = float(result["pred_ns"]), float(task["physical_floor_ns"])
+    if not (P > 0 and t > 0):
+        out.update(correct=True, unscored=f"emulator alarm: no_time_or_floor (t {t}, floor {P})")
+        return out
     if t < P:
         out.update(correct=True, unscored=f"emulator alarm: below_physical_floor ({t:.0f} < {P:.0f} ns)")
         out["audit"].append(f"emulated {t:.0f} ns is below the physical floor {P:.0f} ns: emulator gap or wrong floor")
         return out
+    # the limit: the bytes floor or the arithmetic at the hardware's fastest rates (fp8 double_row TensorE + the other
+    # engines, Strassen-discounted), whichever is larger. Beating the arithmetic part takes a cheaper algorithm: audited
+    # below and the score held at 1 (the bytes floor is never beaten: alarm above).
+    cf = task.get("compute_floor_ns")
+    limit = max(P, float(cf or 0.0))
+    r = min(1.0, limit / t)                                            # in (0, 1]: the fraction of the physical limit
     base = baseline_ns(task)
     rec = min(record_ns, base) if record_ns else base
-    r = math.log2(base / t)
     if t < rec:
-        r += RECORD_BONUS * math.log2(rec / t)
         out["new_record"] = True
-    cf = task.get("compute_floor_ns")
     if cf and t < cf:
         out["audit"].append(f"emulated {t:.0f} ns beats the FLOP floor {cf:.0f} ns: a cheaper algorithm or an emulator gap")
-    if r < R_MIN:
-        out["audit"].append(f"correct but {t / base:.2e}x slower than the baseline: clipped to R_MIN")
-        r = R_MIN
     ps, ps_tn = result.get("perf_sim_ns"), task.get("template_perf_sim_ns")
     if ps and ps_tn and t < task["template_ns"] and ps > ps_tn:
         out["audit"].append(f"emulator faster than the starting kernel, compiler predictor slower ({ps} vs {ps_tn} ns)")
@@ -184,8 +192,19 @@ def score_v2(task: dict, result: dict, record_ns: float | None = None) -> dict:
             out["gpsimd_audit"] = True
             out["audit"].append(f"GpSimd share {g:.1%} above every baseline / expert kernel ({gt:.1%}): its cost rests on "
                                 "NeuronCore-v2 brackets, audit this win")
-    out.update(correct=True, objective=r, speedup=base / t, pred_ns=t, baseline_ns=base, record_ns=rec,
-               roofline_ns=task.get("roofline_ns"), physical_floor_ns=P)
+    chip = result.get("chip") or {}
+    edge = chip.get("throttle_edge_windows")
+    if edge:
+        out["throttle_edge_audit"] = True
+        out["audit"].append(f"{edge} throttled PE window(s) at utilization {THROTTLE_EDGE[0]}-{THROTTLE_EDGE[1]}: the release "
+                            "edge, where silicon's rule is a bracket (next chip version): audit this win")
+    dts = chip.get("dma_transpose_share")
+    if dts and dts > DMA_TRANSPOSE_AUDIT:
+        out["dma_transpose_audit"] = True
+        out["audit"].append(f"DMA-transpose pricing carries {dts:.0%} of the kernel's time (dma.transpose_rate, a bracket; "
+                            "transpose_1024 is the chip's largest replay miss): audit this win")
+    out.update(correct=True, objective=r, pct_physical_limit=100.0 * r, limit_ns=limit, speedup=base / t, pred_ns=t,
+               baseline_ns=base, record_ns=rec, roofline_ns=task.get("roofline_ns"), physical_floor_ns=P)
     return out
 
 

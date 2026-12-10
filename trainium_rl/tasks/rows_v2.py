@@ -24,6 +24,11 @@ def _fmt_tol(t) -> str:
     return " / ".join(f"{x:g}" for x in t) + " (per output)" if isinstance(t, list) else f"{t:g}"
 
 
+def _limit_us(task: dict) -> float:
+    """the reward's denominator (grader.scoring.score_v2): max(physical floor, compute floor)"""
+    return max(float(task["physical_floor_ns"]), float(task.get("compute_floor_ns") or 0.0)) / 1e3
+
+
 def _tol_text(task: dict) -> str:
     """the correctness bound as the grader applies it: fixed tolerances, or the fp8 policy's per-case ones"""
     vis = task["cases"][0]
@@ -51,10 +56,11 @@ def build_prompt_v2(task: dict) -> str:
         f"larger and smaller value ranges, and at the production shape: {_tol_text(task)}\n\n"
         f"A correct starting kernel:\n\n```python\n{task['template'].strip()}\n```\n\n"
         f"Speed is the kernel's Trainium2 latency at the production shape on a model of the hardware. Baseline "
-        f"kernel: {_baseline_us(task):.1f} us.\n"
-        f"Score: log2(baseline time / your time) if correct on every case, so each halving of the time adds 1, with "
-        f"no ceiling. A kernel that is incorrect, does not compile, races, reads memory it never wrote or accesses "
-        f"out of bounds scores below every correct kernel.\n"
+        f"kernel: {_baseline_us(task):.1f} us. Physical limit: {_limit_us(task):.2f} us (the larger of the bytes the "
+        f"task must move at HBM bandwidth and its arithmetic at the hardware's fastest rates).\n"
+        f"Score: physical limit / your time if correct on every case: the fraction of the hardware's limit your kernel "
+        f"reaches, 1.0 at the limit. A kernel that is incorrect, does not compile, races, reads memory it never wrote "
+        f"or accesses out of bounds scores 0, below every correct kernel.\n"
     )
 
 
