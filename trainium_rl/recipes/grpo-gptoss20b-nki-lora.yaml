@@ -76,9 +76,9 @@ reasoning_floor: 0.0          # no reasoning price or floor: MaxRL refuses them,
 # --- Prefetch ---
 enable_prefetch: true       # one-step staleness corrected by the sampling-logprob IS ratio
 
-# --- Dataset: 143 train tasks over 27 families (trainium_rl/data/train); dev / eval held out ---
+# --- Dataset: trainium_rl/data/build_rl_dataset.py; the judged eval split (data/eval) is in neither split ---
 dataset:
-- trainium_rl/data/train
+- trainium_rl/data/rl          # DatasetDict: train 140 tasks; test = the probe (22 dev + held-out family b3)
 
 # --- Sequence Lengths ---
 max_prompt_length: null
@@ -124,15 +124,22 @@ moe_balancing: none          # bias_update would diverge trainer↔vLLM routing 
 gradient_checkpointing_kwargs:
   use_reentrant: true       # a MoE runs reentrant GC (the trainer force-promotes false)
 fp32_grad_reduce: true
-max_grad_norm: 0.05         # Kevin-32B: a tight clip delayed collapse to junk output
+max_grad_norm: 1.0          # set from the pilot's measured norms; Kevin-32B used 0.05 on full fine-tuning (arXiv 2507.11948)
 
 # --- Output ---
 output_dir: checkpoints/grpo-oss-20b-nki-lora
 save_steps: 10
 save_total_limit: 6        # archive the eval-peak checkpoint before it rotates out
 
-# --- Eval: the probe and the judged eval run outside the trainer (trainium_rl/eval/run_eval.sh) ---
-eval_strategy: "no"
+# --- Probe (in training) selects the checkpoint; the judged eval runs outside (trainium_rl/eval/run_eval.sh) ---
+eval_strategy: steps        # the probe: 25 tasks, pass@1, every 10 steps and at step 0
+eval_steps: 10
+eval_on_start: true
+eval_rollout_batch_size: 8   # rows per rank: 4 ranks x 8 >= 25 probe rows, one round
+dataloader_drop_last: false
+metric_for_best_model: reward/objective   # probe mean fraction of the physical limit (failures 0)
+greater_is_better: true
+load_best_model_at_end: true
 
 # --- Logging ---
 logging_steps: 1

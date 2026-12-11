@@ -66,7 +66,8 @@ def _log_alarm(task: dict, kernel: str, reason: str) -> None:
                        f"{task.get('task_id') or task.get('name')}: {reason}")
     os.makedirs(os.path.dirname(ALARM_LEDGER), exist_ok=True)
     with open(ALARM_LEDGER, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"time": time.time(), "task": task.get("task_id") or task.get("name"), "reason": reason,
+        f.write(json.dumps({"time": time.time(), "task": task.get("task_id") or task.get("id") or task.get("name"),
+                            "family": task.get("family"), "reason": reason,
                             "class": cls, "count": alarm_counts[cls], "kernel": kernel}) + "\n")
 
 
@@ -218,6 +219,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
             raise ValueError(f"{ANSWER_KEY!r} must hold a task from trainium_rl.tasks.rows_v2, got {type(task)}")
         traj.info["_task"] = task
         traj.info["family"] = task["family"]
+        traj.info["slices"] = {"family": task["family"]}  # every rollout metric also logged per family: family/<f>/*
         return traj
 
     def _task(self) -> dict:
@@ -239,6 +241,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
                       "roofline_ns", "physical_floor_ns", "stage", "alarm", "unscored", "undefined", "failure",
                       "compiler_crash", "perf_sim_ns")
         }
+        trajectory.info["grade"]["engine"] = (result.get("chip") or {}).get("engine")  # fast, or the reference fallback
         trajectory.info["_submitted_code"] = kernel
         if result.get("audit"):
             trajectory.info["audit"] = result["audit"]
@@ -306,6 +309,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
         metrics["audit/gpsimd"] = 1.0 if g.get("gpsimd_audit") else 0.0
         metrics["outcome/new_record"] = 1.0 if g.get("new_record") else 0.0
         metrics["outcome/compiler_crash"] = 1.0 if g.get("failure") == "compiler_crash" else 0.0
+        metrics["outcome/grader_timeout"] = 1.0 if str(g.get("unscored") or "").startswith("grader timeout") else 0.0
         metrics["episode/submitted"] = 1.0 if g else 0.0
         metrics["episode/runs"] = float(self._tool_calls_made(trajectory, RUN_TOOL))
         return metrics

@@ -7,7 +7,7 @@ import math
 import pytest
 
 from trainium_rl.emulator.chip_reward import bundle_chip_hash
-from trainium_rl.grader.scoring import R_FAIL, grade_v2, score_v2
+from trainium_rl.grader.scoring import R_FAIL, TIMEOUT_V2_S, grade_v2, score_v2, timeout_s
 from trainium_rl.tasks.v2 import FAMS, HBM_BPS, _d, physical_floor_s
 
 P = 50_000.0
@@ -134,3 +134,9 @@ def test_the_alarm_floor_counts_bytes_only():
 def test_a_grader_timeout_is_held_out_never_scored():
     g = score_v2(TASK, {"stage": "timeout", "error": "kernel run exceeded 900 s"})
     assert g["unscored"].startswith("grader timeout") and g["correct"] is False
+
+
+def test_the_grader_timeout_scales_with_the_tasks_own_grading_time():
+    assert timeout_s({}, "submit") == TIMEOUT_V2_S["submit"] and timeout_s({}, "run") == TIMEOUT_V2_S["run"]
+    slow = {"template_score_sec": 707.0}  # the slowest template on the grading box
+    assert timeout_s(slow, "run") > 3 * 707 and timeout_s(slow, "submit") > 3 * 707

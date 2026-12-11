@@ -29,7 +29,9 @@ FORBIDDEN_NAMES = {
     "__builtins__",
 }
 ALLOWED_IMPORTS = {"nki", "numpy", "math"}
-TIMEOUT_V2_S = {"run": 300, "submit": 900}  # compile at production shape <= 60 s; production simulate <= ~5 min
+TIMEOUT_V2_S = {"run": 300, "submit": 900}  # floors; each task scales them by its template's own grading time
+TIMEOUT_SCALE = 3.0  # a variant may take this many times its template's grading seconds (p99 template 299 s, max 707 s)
+TIMEOUT_COMPILE_S = 120  # a new kernel compiles at the production shape; the stored template time hit the compile cache
 # Reward (10 Dec): R = correct x limit / t, the fraction of the physical limit the kernel reaches on the digital Trainium2.
 # limit = max(physical floor: the bytes at HBM bandwidth, compute floor: the FLOPs at the fastest TensorE + engine rates,
 # Strassen-discounted), held at 1 if a cheaper algorithm beats the FLOP part (audited); a correct kernel scores in
@@ -212,6 +214,12 @@ def score_v2(task: dict, result: dict, record_ns: float | None = None) -> dict:
     return out
 
 
+def timeout_s(task: dict, mode: str) -> float:
+    """The grader's wall-clock budget for one request: above every template's measured grading time with headroom, so a
+    held-out timeout (unscored) stays rare and never selects against kernels that are merely slow to simulate."""
+    return max(TIMEOUT_V2_S[mode], TIMEOUT_SCALE * float(task.get("template_score_sec") or 0.0) + TIMEOUT_COMPILE_S)
+
+
 def grade_v2(task: dict, kernel_src: str, mode: str, execute) -> dict:
     """One v2 grade: lint, then ``execute(kernel_src, task, cases, compile_=, timeout=)`` (a run_kernel request in a
     sandbox or subprocess) on the visible case (mode 'run') or every case (mode 'submit'), then score_v2 against the
@@ -223,7 +231,7 @@ def grade_v2(task: dict, kernel_src: str, mode: str, execute) -> dict:
     if reason:
         return {"stage": "lint", "error": reason, "correct": False, "objective": R_FAIL, "s": 0.0, "pct_roofline": 0.0}
     cases = task["cases"][:1] if mode == "run" else [*task["cases"], task["production"]]
-    result = execute(kernel_src, task, cases, compile_=True, timeout=TIMEOUT_V2_S[mode])
+    result = execute(kernel_src, task, cases, compile_=True, timeout=timeout_s(task, mode))
     g = score_v2(task, result, records.best_verified_ns(task["id"]))
     big = g.get("speedup") and g["speedup"] >= LARGE_SPEEDUP
     if mode == "submit" and (g.get("new_record") or big):
