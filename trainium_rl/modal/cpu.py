@@ -202,10 +202,12 @@ RECIPE = "trainium_rl/recipes/grpo-gptoss20b-nki-lora.yaml"
 volume = modal.Volume.from_name("trainium-rl", create_if_missing=True, version=2)
 VOLUME_ROOT = "/mnt/trl"
 PROXY_PORT = 8765
-TEACHER_MAX_TOKENS = 32000
-# a long teacher turn runs for minutes: the client outwaits the proxy's own upstream wait (spend_proxy, 1800 s), so it
+# per-turn output cap by default: OpenRouter holds credit for each request's cap while it runs (Kimi's turns: p99 10k,
+# 1 in 354 above 16k; gpt-oss-120b's reach 32k and cost little to hold, so it runs at --max-tokens 32000)
+TEACHER_MAX_TOKENS = 16000
+# a long teacher turn runs for minutes: the client outwaits the proxy (spend_proxy's credit and upstream waits), so it
 # never abandons and re-sends a generation that is still being billed
-TEACHER_REQUEST_TIMEOUT_S = 1900
+TEACHER_REQUEST_TIMEOUT_S = 2700  # > the proxy's credit wait (600 s) + its upstream wait (1800 s)
 # the teacher's budget goes to the frontier kinds first (attention, decode, MoE, fp8 and MLP blocks), Level-1 ops last
 FAMILY_PRIORITY = ("f", "s", "c", "d", "e", "a", "b", "l")
 
@@ -282,9 +284,9 @@ def census_part(row: str, base_url: str, name: str, part: str, num_samples: int,
 
 
 @app.function(image=image, cpu=WORKER_CPU, memory=WORKER_MEMORY, timeout=12 * 3600, volumes={VOLUME_ROOT: volume},
-              max_containers=32, secrets=[modal.Secret.from_name("openrouter")])
+              max_containers=16, secrets=[modal.Secret.from_name("openrouter")])
 def teacher_part(row: str, model: str, name: str, part: str, num_samples: int, env_kwargs: str, cap_usd: float,
-                 max_turns: int, provider: str) -> dict:
+                 max_turns: int, provider: str, max_tokens: int) -> dict:
     """a teacher on OpenRouter through a spend proxy served from this process (where Modal is importable); every proxy
     of the run adds its spend to one modal.Dict and refuses requests once the run's sum reaches ``cap_usd``
     (spend_proxy.SharedLedger). Its ledger is written to /tmp while the input runs (a Volume refuses reload() with a file
@@ -296,7 +298,7 @@ def teacher_part(row: str, model: str, name: str, part: str, num_samples: int, e
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         return _episodes(row, name, part, num_samples, env_kwargs, f"http://127.0.0.1:{PROXY_PORT}/v1", model,
-                         ["--max_tokens", str(TEACHER_MAX_TOKENS), "--max_turns", str(max_turns),
+                         ["--max_tokens", str(max_tokens), "--max_turns", str(max_turns),
                           "--request_timeout", str(TEACHER_REQUEST_TIMEOUT_S)],
                          {"HALO_EVAL_EXTRA_BODY": json.dumps({"provider": json.loads(provider)} if provider else {})})
     finally:
@@ -366,14 +368,15 @@ def census(name: str, base_url: str, splits: str = "train,dev", num_samples: int
 
 @app.local_entrypoint()
 def teacher(name: str, model: str, cap_usd: float, splits: str = "train", num_samples: int = 1, effort: str = "high",
-            max_turns: int = 8, families: str = "", per_family: int = 0, provider: str = "") -> None:
+            max_turns: int = 8, families: str = "", per_family: int = 0, provider: str = "",
+            max_tokens: int = TEACHER_MAX_TOKENS) -> None:
     """A teacher's episodes on the train tasks, frontier families first, under one dollar cap over every container;
     ``provider`` is OpenRouter's routing object as JSON (Kimi: third-party bf16/fp8 hosts only). Launch with
     ``modal run --detach``; rerunning the same name resumes it and its spend."""
     parts = _parts(_select_rows(splits, families, per_family), num_samples, 1)
     env_kwargs = json.dumps({"reasoning_effort": effort})
     print(f"teacher {name} ({model}): {len(parts)} inputs, cap ${cap_usd}", flush=True)
-    _report(teacher_part.starmap([(r, model, name, part, k, env_kwargs, cap_usd, max_turns, provider)
+    _report(teacher_part.starmap([(r, model, name, part, k, env_kwargs, cap_usd, max_turns, provider, max_tokens)
                                   for r, part, k in parts], return_exceptions=True, order_outputs=False))
 
 

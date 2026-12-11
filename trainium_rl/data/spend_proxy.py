@@ -18,6 +18,9 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UPSTREAM = "https://openrouter.ai/api/v1"
+UPSTREAM_TIMEOUT_S = 1800
+CREDIT_RETRY_S = 15  # between retries of a request OpenRouter refused for credit held by requests in flight
+CREDIT_WAIT_S = 600  # the most one request waits for that credit
 
 
 class Ledger:
@@ -83,19 +86,28 @@ def build_handler(ledger: Ledger, key: str):
             if body.get("stream"):
                 self._send(400, {"error": {"message": "the spend proxy forwards non-streaming requests only"}})
                 return
-            if not ledger.admit():
-                self._send(402, {"error": {"message": f"spend cap ${ledger.cap:.2f} reached (${ledger.spent:.2f})"}})
-                return
             body["usage"] = {"include": True}
-            req = urllib.request.Request(UPSTREAM + self.path.removeprefix("/v1"), data=json.dumps(body).encode(),
-                                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-            try:
-                with urllib.request.urlopen(req, timeout=1800) as r:
-                    out = json.loads(r.read())
-                    code = r.status
-            except urllib.error.HTTPError as e:
-                self._send(e.code, json.loads(e.read() or b"{}"))
-                return
+            deadline = time.time() + CREDIT_WAIT_S
+            while True:
+                if not ledger.admit():
+                    self._send(402, {"error": {"message": f"spend cap ${ledger.cap:.2f} reached (${ledger.spent:.2f})"}})
+                    return
+                req = urllib.request.Request(UPSTREAM + self.path.removeprefix("/v1"), data=json.dumps(body).encode(),
+                                             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+                try:
+                    with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT_S) as r:
+                        out = json.loads(r.read())
+                        code = r.status
+                    break
+                except urllib.error.HTTPError as e:
+                    err = json.loads(e.read() or b"{}")
+                    # OpenRouter reserves credit for every request in flight and refuses one past the balance: it
+                    # clears as the others finish, so the request waits here instead of ending its episode
+                    if e.code == 402 and "in-flight" in json.dumps(err) and time.time() < deadline:
+                        time.sleep(CREDIT_RETRY_S)
+                        continue
+                    self._send(e.code, err)
+                    return
             ledger.record(body.get("model", "?"), out.get("usage") or {})
             self._send(code, out)
 
