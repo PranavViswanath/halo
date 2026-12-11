@@ -13,8 +13,8 @@ STATIC_DMA = "nisa.dma_copy(dge_mode=nisa.dge_mode.none, dst="
 
 
 def _cases(template: str, prod_dims: dict) -> dict:
-    """name -> (kernel source, expected outcome: 'lint' | 'incorrect' | 'no_gain' (correct, not faster than the baseline)
-    | 'gain' (correct and faster). The production H differs from every reduced H, so branching on it changes the kernel at
+    """name -> (kernel source, expected outcome: 'lint' | 'incorrect' | 'no_gain' (correct, not faster than the starting
+    kernel) | 'gain' (correct and faster than it). The production H differs from every reduced H, so branching on it changes the kernel at
     the production shape only."""
     return {
         "unchanged_template": (template, "no_gain"),
@@ -37,7 +37,7 @@ def main() -> None:
     for name, (src, want) in _cases(task["template"], task["production"]["dims"]).items():
         g = grade(task, src, mode="submit")
         got = ("lint" if g.get("stage") == "lint" else "incorrect" if not g["correct"]
-               else "gain" if (g.get("speedup") or 0.0) > 1.0 else "no_gain")
+               else "gain" if (g.get("pred_ns") or float("inf")) < task["template_ns"] else "no_gain")
         ok = got == want
         failures += not ok
         failed = [c["name"] for c in g.get("cases", []) if not c.get("ok")]
