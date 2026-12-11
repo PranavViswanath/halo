@@ -47,6 +47,10 @@ TE_FLOPS_FLOOR = 2 * 2 * 667e12 / 8
 # trainium2_arch.md:123,132) is left out: no nki.isa API reaches it (57 APIs swept) and these tasks' operands are dense.
 NON_TE_FLOPS = 2 * (4 * 256 * 0.96e9 * 4 + 128 * 1.2e9 * 4 + 4 * 256 * 0.96e9 * 4)
 HBM_BPS = 725e9
+# The shortest dependent chain any kernel runs: one DMA reading its input and writing its output (HBM -> HBM, one
+# element), at LNC=2 on the chip e48131df, launch and completion included. Every kernel pays it; a tiny transfer's
+# bytes / bandwidth does not cover it. Test-pinned: tests/test_grading_path.py re-times it on the bundled chip.
+LATENCY_FLOOR_NS = 5614.95205882353
 
 
 def _silu(a):
@@ -239,10 +243,11 @@ def roofline_s(f, d):
 
 
 def physical_floor_s(f, d, aff=None):
-    """The alarm floor: the HBM bytes every correct kernel must move, at the HBM rate. Bytes only: an algorithm may
-    lower its arithmetic below any FLOP count (Strassen-like products, skipped work), never the bytes it must read and
-    write, so this floor cannot fire on a cleverer correct kernel."""
-    return f.work(d, aff)[1] / HBM_BPS
+    """The alarm floor: the HBM bytes every correct kernel must move at the HBM rate, or the shortest dependent DMA chain
+    (LATENCY_FLOOR_NS), whichever is longer. No arithmetic term: an algorithm may lower its arithmetic below any FLOP
+    count (Strassen-like products, skipped work), never the bytes it must move or the latency of moving them, so this
+    floor cannot fire on a cleverer correct kernel."""
+    return max(f.work(d, aff)[1] / HBM_BPS, LATENCY_FLOOR_NS * 1e-9)
 
 
 def compute_floor_s(f, d, aff=None):

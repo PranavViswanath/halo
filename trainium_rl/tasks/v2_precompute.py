@@ -143,7 +143,9 @@ def _c2_expert(d):
                ("derive", lambda p: _blocks(p[3], 128)[1])]
 
 
-def _c1_expert(d):
+def _c1_expert(d, pre_norm=True):
+    """pre_norm: softmax over all experts, top-K, renormalized (ACT1); else top-K, then softmax over the K (ACT2). Both
+    equal the task's softmax over the top-K logits."""
     T, E = d["T"], d["E"]
 
     def k(x, w):
@@ -151,9 +153,25 @@ def _c1_expert(d):
         aff = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.shared_hbm)
         idx = nl.ndarray((T, 8), dtype=nl.int32, buffer=nl.shared_hbm)
         r = router_topk.func(x, w, None, logits, aff, idx, RouterActFnType.SOFTMAX, 8, 1, 1,
-                             router_pre_norm=True, norm_topk_prob=True)
+                             router_pre_norm=pre_norm, norm_topk_prob=pre_norm)
         return r[2], r[1]
     return k
+
+
+def _b2_rolling(B, H, W, D):
+    """attention_tkg on the rolling cache a sliding-window layer keeps in serving: W slots per sequence (the library takes
+    a cache length that is a multiple of 128) holding the W tokens before its position. Slot 0 falls outside the window
+    (the active token is its W-th), so the kernel's window starts at slot 1."""
+    win = _tkg_decode(B, H, W, D, 0, True)
+
+    def k(q, ka, va, kp, vp, pos, kw, vw, mask, pos_f, start_f):
+        return win(q, ka, va, kw, vw, None, mask, pos_f, start_f)
+    return k
+
+
+def _window_rows(cache, pos, W):
+    """[B, 1, W, D]: each sequence's W cache rows before its position (ref_b2 reads the last W - 1 of them)"""
+    return np.stack([cache[b, 0][int(pos[b, 0]) - W:int(pos[b, 0])] for b in range(cache.shape[0])])[:, None]
 
 
 def _f8_expert(d):
@@ -273,6 +291,22 @@ def expert(task):
     raise KeyError(f)
 
 
+def expert_variants(task):
+    """Every configuration of AWS's kernel that computes the task's exact output: [(name, callable, extra inputs)]. The
+    precompute times each and keeps the fastest correct one, so the baseline is the library at its best valid setting."""
+    f, d = task["family"], task["production"]["dims"]
+    out = [("library default", *expert(task))]
+    if f == "b2":
+        W = d["W"]
+        out.append(("rolling window cache", _b2_rolling(d["B"], d["H"], W, d["D"]),
+                    [("derive", lambda p: _window_rows(p[3], p[5], W)), ("derive", lambda p: _window_rows(p[4], p[5], W)),
+                     np.ones((1, d["B"], d["H"], 1), np.uint8), np.full((d["B"], 1), W, np.float32),
+                     np.full((d["B"], 1), 1, np.float32)]))
+    if f == "c1":
+        out.append(("top-K then softmax (ACT2)", _c1_expert(d, pre_norm=False), []))
+    return out
+
+
 def extra_inputs(task, extra):
     """the expert's extra inputs: fixed arrays, or ("derive", fn) entries built from the production inputs (routing
     metadata, padded copies in the library's layout: host-side preparation the NKI Library's contract takes as given)"""
@@ -323,7 +357,7 @@ def precompute(task):
     # timed on the production case's own inputs and judged there, as the grader times a candidate (run_kernel.run):
     # placeholder values (all ones) send data-dependent programs (positions, routing, block tables) down other paths
     pargs, pref = v2.build_case(task, task["production"])
-    tpl = RK.compile_and_emulate(K, args, None, (K, pargs), lambda o: RK.judge(task, task["production"], o, pref, pargs),
+    tpl = RK.compile_and_emulate(K, args, production=(K, pargs), check=lambda o: RK.judge(task, task["production"], o, pref, pargs),
                                  src=task["template"])
     row.update(chip_hash=(tpl.get("chip") or {}).get("chip_hash"), template_ns=tpl.get("pred_ns"), template_perf_sim_ns=tpl.get("perf_sim_ns"),
                template_alarm=tpl.get("alarm"), template_compile_sec=tpl.get("compile_sec"),
@@ -339,27 +373,34 @@ def precompute(task):
     row["template_hidden"] = RK.check_compiled_cases(K, task, hidden, src=task["template"]) if hidden else {}
     row["template_hidden_sec"] = round(time.time() - t0, 1)
     try:
-        E, extra = expert(task)
+        variants = expert_variants(task)
     except NotImplementedError as e:  # no AWS kernel for this family: the template is the baseline, the row stands
         row.update(expert_ns=None, expert_none=str(e)[:200])
         return row
-    epargs = pargs + extra_inputs(task, extra)
-    unjudged = {}
+    timed = []
+    for name, E, extra in variants:
+        epargs = pargs + extra_inputs(task, extra)
+        unjudged = {}
 
-    def expert_check(o):
-        """AWS's kernel judged on the production case like the template: a wrong output = the chip computing AWS's own
-        kernel wrong (the strongest end-to-end check of its semantics). An output in another layout than the task's (a
-        padding row, a fused second output) cannot be compared: recorded as unjudged, never as a mismatch."""
-        try:
-            return RK.judge(task, task["production"], o, pref, pargs)
-        except ValueError as e:
-            unjudged["why"] = str(e)[:200]
-            return {"ok": True}
-    ex = RK.compile_and_emulate(E, args + extra_inputs(task, extra), None, (E, epargs), expert_check, src=_expert_src(task))
-    row.update(expert_ns=ex.get("pred_ns"), expert_perf_sim_ns=ex.get("perf_sim_ns"), expert_alarm=ex.get("alarm"),
+        def expert_check(o, unjudged=unjudged):
+            """AWS's kernel judged on the production case like the template: a wrong output = the chip computing AWS's own
+            kernel wrong (the strongest end-to-end check of its semantics). An output in another layout than the task's (a
+            padding row, a fused second output) cannot be compared: recorded as unjudged, never as a mismatch."""
+            try:
+                return RK.judge(task, task["production"], o, pref, pargs)
+            except ValueError as e:
+                unjudged["why"] = str(e)[:200]
+                return {"ok": True}
+        ex = RK.compile_and_emulate(E, args + extra_inputs(task, extra), production=(E, epargs), check=expert_check,
+                                    src=_expert_src(task) + "|" + name)
+        timed.append((name, ex, unjudged.get("why")))
+    ok = [v for v in timed if v[1].get("pred_ns") and not v[1].get("chip_mismatch")]
+    name, ex, why = min(ok, key=lambda v: v[1]["pred_ns"]) if ok else timed[0]
+    row.update(expert_variant=name, expert_variants={n: e.get("pred_ns") for n, e, _ in timed},
+               expert_ns=ex.get("pred_ns"), expert_perf_sim_ns=ex.get("perf_sim_ns"), expert_alarm=ex.get("alarm"),
                expert_compile_sec=ex.get("compile_sec"), expert_compile_cache_hit=ex.get("compile_cache_hit"),
                expert_emulate_sec=ex.get("emulate_sec"), expert_chip_mismatch=ex.get("chip_mismatch"),
-               expert_unjudged=unjudged.get("why"), expert_engine=(ex.get("chip") or {}).get("engine"), expert_corners=(ex.get("chip") or {}).get("corner_totals"), expert_profile=(ex.get("chip") or {}).get("profile"),
+               expert_unjudged=why, expert_engine=(ex.get("chip") or {}).get("engine"), expert_corners=(ex.get("chip") or {}).get("corner_totals"), expert_profile=(ex.get("chip") or {}).get("profile"),
                expert_held_out=ex.get("held_out"),
                expert_compile_error=ex.get("compile_error"),
                expert_undefined={k: str(ex[k])[:300] for k in ("race", "uninitialized_read", "out_of_bounds",

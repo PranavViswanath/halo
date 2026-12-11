@@ -8,7 +8,7 @@ import pytest
 
 from trainium_rl.emulator.chip_reward import bundle_chip_hash
 from trainium_rl.grader.scoring import R_FAIL, TIMEOUT_V2_S, grade_v2, score_v2, timeout_s
-from trainium_rl.tasks.v2 import FAMS, HBM_BPS, _d, physical_floor_s
+from trainium_rl.tasks.v2 import FAMS, HBM_BPS, LATENCY_FLOOR_NS, _d, physical_floor_s
 
 P = 50_000.0
 BASE = 400_000.0
@@ -133,11 +133,16 @@ def test_throttle_edge_and_dma_transpose_flag_for_audit_without_changing_the_rew
     assert plain["objective"] == edge["objective"] == dmat["objective"] == low["objective"]
 
 
-def test_the_alarm_floor_counts_bytes_only():
+def test_the_alarm_floor_is_the_bytes_or_the_shortest_dependent_chain_never_arithmetic():
+    latency_bound = bytes_bound = 0
     for f in FAMS.values():
         for t in f.reduced:
             d = _d(f, t)
-            assert physical_floor_s(f, d) == pytest.approx(f.work(d)[1] / HBM_BPS)
+            byte_s = f.work(d)[1] / HBM_BPS
+            assert physical_floor_s(f, d) == pytest.approx(max(byte_s, LATENCY_FLOOR_NS * 1e-9))
+            latency_bound += byte_s < LATENCY_FLOOR_NS * 1e-9
+            bytes_bound += byte_s > LATENCY_FLOOR_NS * 1e-9
+    assert latency_bound and bytes_bound  # both terms bind somewhere, so neither half of the max is untested
 
 
 def test_a_grader_timeout_is_held_out_never_scored():

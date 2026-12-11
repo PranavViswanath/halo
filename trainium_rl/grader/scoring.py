@@ -33,7 +33,8 @@ TIMEOUT_V2_S = {"run": 300, "submit": 900}  # floors; each task scales them by i
 TIMEOUT_SCALE = 3.0  # a variant may take this many times its template's grading seconds (p99 template 299 s, max 707 s)
 TIMEOUT_COMPILE_S = 120  # a new kernel compiles at the production shape; the stored template time hit the compile cache
 # Reward (10 Dec): R = correct x limit / t, the fraction of the physical limit the kernel reaches on the digital Trainium2.
-# limit = max(physical floor: the bytes at HBM bandwidth, compute floor: the FLOPs at the fastest TensorE + engine rates,
+# limit = max(physical floor: the bytes at HBM bandwidth or the shortest dependent DMA chain, whichever is longer,
+# compute floor: the FLOPs at the fastest TensorE + engine rates,
 # Strassen-discounted), held at 1 if a cheaper algorithm beats the FLOP part (audited); a correct kernel scores in
 # (0, 1], so every failure (incorrect on the simulator or on the compiled program, uncompiled, lint, timeout, a race, an
 # uninitialized read, an out-of-bounds access, no submission) scores R_FAIL = 0, below every correct kernel. A time below
