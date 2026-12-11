@@ -11,6 +11,7 @@ import pytest
 from trainium_rl.grader import grade as G
 from trainium_rl.grader import run_kernel as RK
 from trainium_rl.grader.run_kernel import production_regime_cases
+from trainium_rl.tasks import v2
 from trainium_rl.tasks.rows_v2 import PRECOMPUTE, load_tasks_v2
 from trainium_rl.tasks.v2 import LATENCY_FLOOR_NS
 
@@ -69,3 +70,7 @@ def test_the_latency_floor_is_the_chips_own_shortest_dependent_kernel(monkeypatc
     x = np.ones((1, 1), np.float32)
     r = RK.compile_and_emulate(_one_dma, [x], (_one_dma, [x]), lambda o: {"ok": bool(np.array_equal(np.asarray(o), x))})
     assert r["pred_ns"] == pytest.approx(LATENCY_FLOOR_NS, rel=1e-12)
+
+
+def test_every_family_has_its_math_counted_in_the_roofline():
+    assert set(v2.OPS) == set(v2.FAMS)

@@ -47,6 +47,15 @@ TE_FLOPS_FLOOR = 2 * 2 * 667e12 / 8
 # trainium2_arch.md:123,132) is left out: no nki.isa API reaches it (57 APIs swept) and these tasks' operands are dense.
 NON_TE_FLOPS = 2 * (4 * 256 * 0.96e9 * 4 + 128 * 1.2e9 * 4 + 4 * 256 * 0.96e9 * 4)
 HBM_BPS = 725e9
+# Engine rates for the roofline, both physical cores (LNC=2), from the shipped registry: TensorE 128 x 128 MACs per cycle
+# at clk.pe 2.4 GHz, doubled by fp8 double_row (pe.fp8_double_row, fp8-policy tasks only: POLICY_BF16 allows bf16 and
+# fp32). Transcendentals: ScalarE 1 element per cycle per partition at 1.2 GHz (compute.trn2_act_fixed) plus GpSimd
+# ACTIVATE at a quarter of that (pool.activation, AWS: rsqrt on GpSimd "4x lower than Scalar Engine"). Element work:
+# ScalarE, VectorE at its performance-mode peak of 4 elements per cycle at 0.96 GHz (dve.perf4x) and GpSimd at 2
+# 16-bit elements per cycle at 1.2 GHz (pool.elementwise).
+PE_FLOPS = {"bf16": 2 * 2 * 128 * 128 * 2.4e9, "fp8": 2 * 2 * 2 * 128 * 128 * 2.4e9}
+TRANSCENDENTALS_PER_S = 2 * 128 * (1.2e9 + 1.2e9 / 4)
+ELEMENTS_PER_S = 2 * 128 * (1.2e9 + 4 * 0.96e9 + 2 * 1.2e9)
 # The shortest dependent chain any kernel runs: one DMA reading its input and writing its output (HBM -> HBM, one
 # element), at LNC=2 on the chip e48131df, launch and completion included. Every kernel pays it; a tiny transfer's
 # bytes / bandwidth does not cover it. Test-pinned: tests/test_grading_path.py re-times it on the bundled chip.
@@ -251,9 +260,11 @@ def physical_floor_s(f, d, aff=None):
 
 
 def compute_floor_s(f, d, aff=None):
-    """The FLOP count at the fastest rates with Strassen's discount: logged as an audit when beaten, never an alarm,
-    because a cleverer algorithm can do less arithmetic than this counts."""
-    return _te_s(f.work(d, aff)[0], TE_FLOPS_FLOOR + NON_TE_FLOPS, True)
+    """The engine roofline: the largest of the task's matmul FLOPs at TensorE's rate for its dtype, its transcendentals
+    at the engines that evaluate them, and its off-TensorE element work at all three element engines together (counts
+    from the task's math: OPS). Beating it takes moving work across engines or doing less of it: audited and held out
+    (grader.scoring quarantine), never an alarm."""
+    return max(floor_terms_s(f, d, aff)[k] for k in ("pe", "act", "elementwise"))
 
 
 FAMS = {
@@ -1249,6 +1260,70 @@ def split_of(family: str, dims: tuple) -> str:
     return next(s for s, r in SPLIT_BUCKETS.items() if b in r)
 
 
+def _routed_pairs(d, aff):
+    """(token, expert) pairs the experts compute: every pair without routing, the routed ones with it (as _work_f5)"""
+    return d["T"] * d["E"] if aff is None else int((np.asarray(aff, np.float64) != 0).sum())
+
+
+def _attn(heads, queries, keys, D):
+    """softmax attention's own element work: one exp and one max per score, the output rows normalised"""
+    n = heads * queries * keys
+    return n, n + heads * queries * D
+
+
+def _mlp_ops(T, H, I):
+    """SwiGLU with RMSNorm: a sigmoid per gate element and an rsqrt per token; the SiLU and gate products, the norm's
+    square and scale, and the down projection's PSUM evacuation"""
+    return T * I + T, 2 * T * I + 3 * T * H
+
+
+# family -> (dims, aff) -> (transcendentals, off-TensorE element operations) the task's math requires: exps, sigmoids
+# and rsqrts; maxima, products, norms, quantisation and the PSUM evacuation of every matmul output that no
+# transcendental consumes. Counted from the reference, never from a kernel.
+OPS = {
+    "f1": lambda d, aff=None: _attn(d["BH"], d["S"], (d["S"] + 1) / 2, d["D"]),
+    "s1": lambda d, aff=None: _attn(d["BH"], d["S"], min(d["W"], d["S"]), d["D"]),
+    "f2": lambda d, aff=None: _attn(d["B"] * d["H"], d["T"], d["S"] + d["T"], d["D"]),
+    "b1": lambda d, aff=None: _attn(d["B"] * d["H"], 1, d["S"], d["D"]),
+    "b2": lambda d, aff=None: _attn(d["B"] * d["H"], 1, d["W"], d["D"]),
+    "b3": lambda d, aff=None: _attn(d["B"] * d["H"], 1, d["S"], d["C"]),
+    "a1": lambda d, aff=None: (lambda n, BS, I: (n[0], n[1] + BS * I + 3 * BS * d["H"] + 2 * BS * (d["NQ"] + d["NKV"]) * d["D"]))(
+        _attn(d["B"] * d["NQ"], d["S"], (d["S"] + 1) / 2, d["D"]), d["B"] * d["S"], (d["NQ"] + 2 * d["NKV"]) * d["D"]),
+    "f3": lambda d, aff=None: _mlp_ops(d["B"] * d["S"], d["H"], d["I"]),
+    "f4": lambda d, aff=None: _mlp_ops(d["B"] * d["S"], d["H"], d["I"]),
+    "d2": lambda d, aff=None: (lambda t, e: (t, e + 2 * d["B"] * d["S"] * d["H"]))(*_mlp_ops(d["B"] * d["S"], d["H"], d["I"])),
+    "f5": lambda d, aff=None: (lambda R: (R * d["I"], 2 * R * d["I"] + R * d["H"] + d["T"] * d["H"]))(_routed_pairs(d, aff)),
+    "c2": lambda d, aff=None: (lambda R: (R * d["I"], 2 * R * d["I"] + R * d["H"] + d["T"] * d["H"]))(_routed_pairs(d, aff)),
+    "c3": lambda d, aff=None: (lambda R: (R * d["I"], 2 * R * d["I"] + R * d["H"] + d["T"] * d["H"]))(_routed_pairs(d, aff)),
+    "f6": lambda d, aff=None: (d["B"] * d["S"], 2 * d["B"] * d["S"] * d["H"] + d["B"] * d["S"] * d["I"]),
+    "f7": lambda d, aff=None: (0, d["B"] * d["S"] * d["H"]),
+    "d1": lambda d, aff=None: (0, 2 * d["B"] * d["S"] * d["H"] + d["B"] * d["S"] * d["I"]),
+    "d3": lambda d, aff=None: (0, 2 * d["B"] * d["S"] * d["N"] * d["D"] + d["B"] * d["S"] * d["H"]),
+    "e1": lambda d, aff=None: (d["B"] * d["S"], 4 * d["B"] * d["S"] * d["H"]),
+    "e2": lambda d, aff=None: (0, d["B"] * d["S"] * ((d["NQ"] + 2 * d["NKV"]) * d["D"] + 2 * (d["NQ"] + d["NKV"]) * d["D"])),
+    "c1": lambda d, aff=None: (d["T"] * d["K"], 2 * d["T"] * d["E"]),
+    "f8": lambda d, aff=None: (d["B"] * d["NQ"] * d["S"] + d["B"] * d["I"] + 2 * d["B"],
+                               d["B"] * d["NQ"] * (d["S"] + d["D"]) + d["B"] * (d["NQ"] + 2) * d["D"] + 2 * d["B"] * d["I"]
+                               + 4 * d["B"] * d["H"]),
+    "l1": lambda d, aff=None: (0, d["T"] * d["N"]),
+    "l2": lambda d, aff=None: (d["T"] * d["N"], d["T"] * d["N"]),
+    "l3": lambda d, aff=None: (d["T"] * d["N"], 2 * d["T"] * d["N"]),
+    "l4": lambda d, aff=None: (d["T"], 2 * d["T"] * d["N"]),
+    "l5": lambda d, aff=None: (0, d["T"] * d["N"]),
+    "l6": lambda d, aff=None: (0, d["M"] * d["N"]),
+}
+
+
+def floor_terms_s(f, d, aff=None) -> dict:
+    """Every term of the task's floor, in seconds: TensorE (pe), transcendentals (act), off-TensorE element work
+    (elementwise), HBM bytes (bytes) and the shortest dependent DMA chain (latency)."""
+    mms, nbytes = f.work(d, aff)
+    trans, elem = OPS[f.name](d, aff)
+    fp8 = (f.policy or POLICY_BF16) is not POLICY_BF16 and "float8_e4m3" in (f.policy or {}).get("allowed", [])
+    return {"pe": _te_s(mms, PE_FLOPS["fp8" if fp8 else "bf16"], False), "act": trans / TRANSCENDENTALS_PER_S,
+            "elementwise": (trans + elem) / ELEMENTS_PER_S, "bytes": nbytes / HBM_BPS, "latency": LATENCY_FLOOR_NS * 1e-9}
+
+
 def build_task(family: str, label: str, dims: tuple, mode: str = "optimize") -> dict:
     f = FAMS[family]
     d = _d(f, dims)
@@ -1283,6 +1358,7 @@ def build_task(family: str, label: str, dims: tuple, mode: str = "optimize") -> 
         "roofline_ns": roofline_s(f, d) * 1e9,
         "physical_floor_ns": physical_floor_s(f, d, aff) * 1e9,
         "compute_floor_ns": compute_floor_s(f, d, aff) * 1e9,
+        "floor_terms_ns": {k: v * 1e9 for k, v in floor_terms_s(f, d, aff).items()},
         "split": split_of(family, dims),
     }
 

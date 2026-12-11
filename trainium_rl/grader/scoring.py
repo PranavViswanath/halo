@@ -34,8 +34,9 @@ TIMEOUT_SCALE = 3.0  # a variant may take this many times its template's grading
 TIMEOUT_COMPILE_S = 120  # a new kernel compiles at the production shape; the stored template time hit the compile cache
 # Reward (10 Dec): R = correct x limit / t, the fraction of the physical limit the kernel reaches on the digital Trainium2.
 # limit = max(physical floor: the bytes at HBM bandwidth or the shortest dependent DMA chain, whichever is longer,
-# compute floor: the FLOPs at the fastest TensorE + engine rates,
-# Strassen-discounted), held at 1 if a cheaper algorithm beats the FLOP part (audited); a correct kernel scores in
+# compute floor: the engine roofline from the task's math, i.e. its matmul FLOPs at TensorE's rate for its dtype, its
+# transcendentals and its off-TensorE element work, tasks.v2.floor_terms_s); a kernel beating the roofline is held out
+# for audit (quarantine) at 1; a correct kernel scores in
 # (0, 1], so every failure (incorrect on the simulator or on the compiled program, uncompiled, lint, timeout, a race, an
 # uninitialized read, an out-of-bounds access, no submission) scores R_FAIL = 0, below every correct kernel. A time below
 # the floor is an emulator alarm: held out (unscored), counted, never a reward. Nothing human in it: no baseline, cap,
@@ -183,9 +184,8 @@ def score_v2(task: dict, result: dict, record_ns: float | None = None) -> dict:
         out.update(correct=True, unscored=f"emulator alarm: below_physical_floor ({t:.0f} < {P:.0f} ns)")
         out["audit"].append(f"emulated {t:.0f} ns is below the physical floor {P:.0f} ns: emulator gap or wrong floor")
         return out
-    # the limit: the bytes floor or the arithmetic at the hardware's fastest rates (fp8 double_row TensorE + the other
-    # engines, Strassen-discounted), whichever is larger. Beating the arithmetic part takes a cheaper algorithm: audited
-    # below and the score held at 1 (the bytes floor is never beaten: alarm above).
+    # the limit: the physical floor or the engine roofline, whichever is larger. Beating the roofline takes moving work
+    # across engines or doing less of it: audited below and quarantined (the physical floor is never beaten: alarm above).
     cf = task.get("compute_floor_ns")
     limit = max(P, float(cf or 0.0))
     r = min(1.0, limit / t)                                            # in (0, 1]: the fraction of the physical limit
