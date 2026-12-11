@@ -5,7 +5,7 @@
 # Derived from examples/grpo/environmental/gptoss/vllm/gptoss-20b-code-contests-lora-ep1.yaml (servers, IS bands, R3).
 # Grader: numba==0.64.0 and the pinned toolchain (trainium_rl/eval/run_eval.sh installs both); the environment refuses
 # to start without them. Launch: 4 train GPUs + 2 vLLM servers TP=2 on the other 4:
-#   CUDA_VISIBLE_DEVICES=4,5,6,7 DIST_NCCL_TIMEOUT_MINUTES=90 torchrun --nproc_per_node=4 \
+#   CUDA_VISIBLE_DEVICES=4,5,6,7 DIST_NCCL_TIMEOUT_MINUTES=150 torchrun --nproc_per_node=4 \
 #     trainium_rl/rl/train_grpo.py trainium_rl/recipes/grpo-gptoss20b-nki-lora.yaml
 model_name_or_path: unsloth/gpt-oss-20b-BF16
 # reset_sinks=false keeps pretrained sinks frozen to match vLLM; FA4 is the sink-carrying impl. See agent-docs/models/gpt-oss.md.
@@ -46,7 +46,8 @@ max_turns: 8
 environment_kwargs:
   max_runs: 1
   submission_reward: 0.0
-rollout_actor_budget: 128
+rollout_actor_budget: 16           # each actor process builds its own environment; grading parallelism is the host's
+                                   # grade slots (grader.grade._grade_slot: CPUs / 8), not the actor count
 max_concurrent_rollouts: 64
 
 # --- vLLM Servers ---
@@ -60,8 +61,9 @@ request_timeout: 1200.0       # per HTTP call = one turn; at least twice the tur
                               # speed at peak concurrency (agent-docs/training-methods/async-grpo/performance.md#sizing-a-run)
 max_retries: 1                # per turn: a failed or timed-out request is re-issued, not the episode;
                               # (1 + max_retries) x request_timeout must fit inside episode_timeout
-episode_timeout: 3600         # whole-episode deadline in engine-serving time (a weight-sync pause is credited
-                              # back); must stay below the NCCL watchdog (DIST_NCCL_TIMEOUT_MINUTES)
+episode_timeout: 7200         # whole-episode deadline in engine-serving time (a weight-sync pause is credited
+                              # back); covers a run and a submit on the slowest task plus a wait for a grade slot;
+                              # must stay below the NCCL watchdog (DIST_NCCL_TIMEOUT_MINUTES=150 in the launch line)
 
 # --- Rollout Generation ---
 rollout_temperature: 1.0     # on-policy; the trainer and the engine's IS reference must score at this temperature

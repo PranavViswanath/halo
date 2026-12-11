@@ -18,6 +18,7 @@ RoPE, b1 paged-KV decode, b2 sliding-window decode, b3 MLA decode, c1 router top
 c2 MoE prefill grouped GEMM, c3 selective-expert MoE decode, f8 decode megakernel, s1 sink + sliding-window prefill.
 """
 
+import dataclasses
 import hashlib
 import json
 from dataclasses import dataclass
@@ -185,6 +186,8 @@ class Fam:
     check: object = None  # (out, ref, args) -> ([relerr per output], [rms per output]): a family-specific judge
     workaff: object = None  # (dims, rng seeded as the production draw) -> the routing the work function counts
     dimref: bool = False  # reference / recipe / check take the case's dims first
+    inplace: tuple = ()  # inputs the kernel updates in place (a KV cache): their final contents are judged outputs, after
+    #                      the kernel's own, so skipping the update fails; the reference returns them in the same order
 
 
 def _d(f, t):
@@ -326,7 +329,7 @@ PRODUCTION = {
     "f2": [(f"{m}_B{B}_T{T}_S{S}", (B, H, T, S, dd)) for (m, H, dd) in
            (("gemma3_27b_tp16", 2, 128), ("qwen3_235b_tp16", 4, 128), ("llama4scout_tp8", 5, 128),
             ("llama3_70b_tp8", 8, 128), ("gptoss_tp8", 8, 64))
-           for B in (4, 8) for T in (1, 4) for S in (4096, 8192)],
+           for B in (4, 8) for T in (1, 4) for S in ((8192,) if B == 4 else (4096,))],
     "f3": [(f"{m}_S{S}", (1, S, H, I)) for (m, H, I) in
            (("llama3_70b_tp16", 8192, 2048), ("qwen3_32b_tp16", 5120, 1536), ("gptoss_dense_tp8", 3072, 1536))
            for S in (512, 1024)],
@@ -1105,15 +1108,18 @@ PRODUCTION.update({
            for B in (4, 8) for S in (4096,)],
     # b2: gpt-oss sliding-window layers (sliding_window 128): TP8 -> 8 q heads on one kv head, D 64; gpt-oss-20b
     # (64 q / 8 kv) TP4 -> 16 q on 2 kv: one kv head's group of 8 per call
-    "b2": [(f"gptoss_tp8_B{B}_S{S}", (B, 8, S, 64, 128)) for B in (4, 8, 16) for S in (4096, 8192)],
+    # the window reads 128 positions whatever S is, so rows differ by batch only (S 8192 duplicated S 4096 exactly)
+    "b2": [(f"gptoss_tp8_B{B}_S4096", (B, 8, 4096, 64, 128)) for B in (4, 8, 16, 32, 64)],
     # b3: DeepSeek-V3 MLA (128 heads, kv_lora_rank 512, qk_rope_head_dim 64): TP8 -> 16 heads, TP16 -> 8
     "b3": [(f"deepseekv3_tp{tp}_B{B}_S{S}", (B, 128 // tp, S, 512, 64)) for tp in (8, 16) for B in (4, 8) for S in (4096,)],
     # c1: the router is replicated on every rank (full H); softmax top-8 routers: qwen3-235b-a22b (H 4096, 128
     # experts), qwen3-30b-a3b (H 2048, 128), qwen2-57b-a14b (H 3584, 64). K is fixed at 8 for the family: a kernel
     # cannot read K from its input shapes.
+    # c1: decode (T 32) and prefill under the sequence-parallel router AWS recommends for prefill ("During prefill, we
+    # recommend configuring the router in sequence parallel mode", NxD MoE guide): a 2,048-token chunk over TP8 = 256 per rank
     "c1": [(f"{m}_T{T}", (T, H, E, 8)) for (m, H, E) in
            (("qwen3_235b", 4096, 128), ("qwen3_30b", 2048, 128), ("qwen2_57b", 3584, 64))
-           for T in (32, 2048)],
+           for T in (32, 256)],
     # c2: expert parallel prefill: qwen3-30b-a3b EP8 (16 of 128 experts, H 2048, I 768, top 8), qwen3-235b-a22b EP16
     # (8 of 128, H 4096, I 1536, top 8); routing Zipf-skewed so tokens per expert are uneven
     "c2": [(f"{m}_T{T}", (T, H, I, E, EG, K)) for (m, H, I, E, EG, K) in
@@ -1121,9 +1127,11 @@ PRODUCTION.update({
            for T in (512, 1024)],
     # c3: all experts on the rank, I sharded by TP: gpt-oss-20b TP8 (32 experts, top 4, H 3072, I 2880 / 8 -> 384),
     # llama4-scout TP16 (16 experts, top 1, H 5120, I 8192 / 16 = 512)
+    # gpt-oss T64 is left out: one grade of it holds ~290 GB (the chip's 8 corner workers at ~32 GB each) for ~40 min,
+    # more than a grading host can give one task; T4 and T16 keep the shape family
     "c3": [(f"{m}_T{T}", (T, H, I, E, K)) for (m, H, I, E, K) in
            (("gptoss20b_tp8", _GPT_H, 384, 32, 4), ("llama4scout_tp16", 5120, 512, 16, 1))
-           for T in (4, 16, 64)],
+           for T in (4, 16, 64) if not (m == "gptoss20b_tp8" and T == 64)],
     # f8: one decoder layer per rank, one KV head per rank: llama3-70b TP16 (4 q, I 1792) and TP8 (8 q, I 3584),
     # qwen3-32b TP8 (8 q, I 3200)
     "f8": [(f"{m}_B{B}_S{S}", (B, S, H, nq, 128, I)) for (m, H, nq, I) in
@@ -1134,6 +1142,150 @@ PRODUCTION.update({
            for S in (2048, 4096, 8192)],
 })
 
+
+# ================================================================== S2: gpt-oss sliding-window attention block (11 Dec): the
+# contract of the NKI Library's fused gpt-oss kernel (experimental/attention/swa_fused_cte, its torch spec ported): QKV
+# projection + bias -> RoPE + q scale -> window-128 attention with per-head sinks over the paged cache's last prior block
+# and the new tokens -> output projection + bias, the new tokens' K / V written into the paged cache in place. The cache
+# is judged (Fam.inplace): a kernel that skips the write fails. gpt-oss-20b and 120b share these attention shapes.
+SWA_W = 128  # gpt-oss sliding window, one 128-row cache block
+
+
+def ref_s2(d, x, wqkv, wo, k_cache, v_cache, block_tables, cos, sin, sink, prior, qkv_bias, o_bias):
+    """(out [B, S, H], k_cache, v_cache after the write) in float64"""
+    B, S, H = x.shape
+    NQ, NKV, D = d["NQ"], d["NKV"], d["D"]
+    bt = block_tables.astype(np.int64)
+    pr = int(prior[0, 0])
+    npb = pr // SWA_W
+    qkv = x @ wqkv + qkv_bias[0]
+    q = qkv[..., :NQ * D].reshape(B, S, NQ, D)
+    k = qkv[..., NQ * D:(NQ + NKV) * D].reshape(B, S, NKV, D)
+    v = qkv[..., (NQ + NKV) * D:].reshape(B, S, NKV, D)
+
+    def rope(t):
+        return t * cos[:, :, None] + np.concatenate([-t[..., D // 2:], t[..., :D // 2]], -1) * sin[:, :, None]
+    q, k = rope(q) * D ** -0.5, rope(k)
+    kc, vc = k_cache.copy(), v_cache.copy()
+    for b in range(B):
+        for s in range(S):
+            kc[bt[b, npb + s // SWA_W], :, s % SWA_W] = k[b, s]
+            vc[bt[b, npb + s // SWA_W], :, s % SWA_W] = v[b, s]
+    out = np.zeros((B, S, H))
+    qp, kp = np.arange(S)[:, None] + pr, np.arange(pr + S)[None, :]
+    drop = (kp > qp) | (kp < qp - (SWA_W - 1))
+    for b in range(B):
+        ks = np.concatenate([kc[bt[b, p // SWA_W], :, p % SWA_W][None] for p in range(pr)] + [k[b]]) if pr else k[b]
+        vs = np.concatenate([vc[bt[b, p // SWA_W], :, p % SWA_W][None] for p in range(pr)] + [v[b]]) if pr else v[b]
+        att = np.zeros((S, NQ, D))
+        for h in range(NQ):
+            g = h // (NQ // NKV)
+            sc = np.where(drop, -np.inf, q[b, :, h] @ ks[:, g].T)
+            m = np.maximum(sc.max(1, keepdims=True), sink[b, h])
+            e = np.exp(sc - m)
+            att[:, h] = (e @ vs[:, g]) / (e.sum(1, keepdims=True) + np.exp(sink[b, h] - m))
+        out[b] = att.reshape(S, NQ * D) @ wo + o_bias[0]
+    return out, kc, vc
+
+
+def _s2_blocks(d):
+    """(logical blocks per sequence, physical blocks): the prior capacity NB blocks plus the new tokens' S / 128, and two
+    spare physical blocks no table entry names"""
+    mb = d["NB"] + d["S"] // SWA_W
+    return mb, d["B"] * mb + 2
+
+
+def _work_s2(d, aff=None):
+    """QKV, window-128 attention (each query sees at most 128 keys) and the output projection; bytes: x, the weights and
+    biases, the new K / V written, cos / sin, sinks, the table and out (the window block read is left out: a prior of 0
+    needs none, so the floor stays a lower bound)."""
+    B, S, H, NQ, NKV, D = d["B"], d["S"], d["H"], d["NQ"], d["NKV"], d["D"]
+    I = (NQ + 2 * NKV) * D
+    mms = [(B * S, H, I, 1), (S, D, SWA_W, B * NQ), (S, SWA_W, D, B * NQ), (B * S, NQ * D, H, 1)]
+    nbytes = (2 * 2 * B * S * H + 2 * (H * I + NQ * D * H + I + H) + 2 * 2 * B * S * NKV * D + 2 * 4 * B * S * D
+              + 4 * B * NQ + 4 * B * _s2_blocks(d)[0] + 4)
+    return mms, nbytes
+
+
+def _make_s2(d, regime, rng, draw):
+    """a different prior length (a multiple of 128, 0 to NB blocks), shuffled block table, junk-filled cache (the new
+    tokens' blocks included, so an unwritten block fails), sinks, biases and RoPE angles in every case. x is the layer's
+    post-RMSNorm hidden, rows of unit RMS with outlier channels kept (as _make_a1: an unnormalized x would make the
+    softmax one-hot)."""
+    B, S, NQ, D = d["B"], d["S"], d["NQ"], d["D"]
+    mb, nblk = _s2_blocks(d)
+    ang = rng.random((B, S, D // 2)) * 6.0
+    x = draw("x").astype(np.float64)
+    return {"x": (x / np.sqrt((x * x).mean(-1, keepdims=True))).astype(BF16), "wqkv": draw("wqkv").astype(BF16),
+            "wo": draw("wo").astype(BF16),
+            "k_cache": rng.standard_normal((nblk, d["NKV"], SWA_W, D)).astype(BF16),
+            "v_cache": rng.standard_normal((nblk, d["NKV"], SWA_W, D)).astype(BF16),
+            "block_tables": rng.permutation(nblk)[:B * mb].astype(np.int32).reshape(B, mb),
+            "cos": np.concatenate([np.cos(ang)] * 2, -1).astype(np.float32),
+            "sin": np.concatenate([np.sin(ang)] * 2, -1).astype(np.float32),
+            "sink": (2.0 * rng.standard_normal((B, NQ))).astype(np.float32),
+            "prior": np.array([[SWA_W * int(rng.integers(0, d["NB"] + 1))]], np.int32),
+            "qkv_bias": (0.1 * rng.standard_normal((1, (NQ + 2 * d["NKV"]) * D))).astype(BF16),
+            "o_bias": (0.1 * rng.standard_normal((1, d["H"]))).astype(BF16)}
+
+
+TORCH.update({
+    "s2": """def reference(x, wqkv, wo, k_cache, v_cache, block_tables, cos, sin, sink, prior, qkv_bias, o_bias):
+    # one gpt-oss sliding-window layer (W = 128), prefill of S new tokens per sequence. x [B,S,H] bf16; wqkv [H,(NQ+2*NKV)*D]
+    # (columns: NQ q heads | NKV k heads | NKV v heads); wo [NQ*D,H]; k_cache / v_cache [blocks,NKV,128,D] bf16, paged:
+    # sequence b's token p (absolute position) lives in block block_tables[b, p // 128], row p % 128; prior [1,1] int32:
+    # tokens already cached per sequence (a multiple of 128, read at run time); the new tokens follow at prior + s.
+    # cos / sin [B,S,D] fp32 (half-split RoPE); sink [B,NQ] fp32 (a logit in the softmax denominator only).
+    # RETURNS out; ALSO writes the new tokens' post-RoPE K and V into k_cache / v_cache IN PLACE (judged, with every other
+    # block left unchanged).
+    B, S, H = x.shape; D = k_cache.shape[-1]; NQ = wo.shape[0] // D; NKV = k_cache.shape[1]; P = int(prior)
+    qkv = x.float() @ wqkv.float() + qkv_bias.float()[0]
+    q, k, v = qkv.split([NQ * D, NKV * D, NKV * D], -1)
+    rope = lambda t: t * cos[:, :, None] + torch.cat([-t[..., D // 2:], t[..., :D // 2]], -1) * sin[:, :, None]
+    q = rope(q.unflatten(-1, (NQ, D))) * D ** -0.5; k = rope(k.unflatten(-1, (NKV, D))); v = v.unflatten(-1, (NKV, D))
+    for b in range(B):
+        for s in range(S):
+            k_cache[block_tables[b, (P + s) // 128], :, (P + s) % 128] = k[b, s]
+            v_cache[block_tables[b, (P + s) // 128], :, (P + s) % 128] = v[b, s]
+    # query at P + s sees keys P + s - 127 .. P + s (cached prior ones included), GQA head h -> kv head h // (NQ // NKV)
+    keys = cached keys and values of positions 0 .. P + S - 1 gathered through block_tables
+    s = q @ keys^T masked to the window; probs = softmax([s, sink[b, h]])[:-1]; o = probs @ values
+    return (o.flatten(-2) @ wo.float() + o_bias.float()[0]).to(x.dtype)                        # [B, S, H]
+""",
+})
+
+FAMS.update({
+    # fp8 MLP prefill: d2's contract (reference, fp8 recipe, inputs, starting kernel) at prefill token counts, where the
+    # MLP is TensorE-bound and fp8 double_row is the lever
+    "d4": dataclasses.replace(FAMS["d2"], name="d4", block="fp8 MLP prefill",
+                              reduced=((256, 1, 1024, 1024), (128, 2, 1024, 640), (384, 1, 1536, 384))),
+    "s2": Fam("s2", "gpt-oss sliding-window attention block, prefill (QKV + RoPE + attention with sinks + O-proj, paged "
+                    "KV-cache write)",
+              ("x", "wqkv", "wo", "k_cache", "v_cache", "block_tables", "cos", "sin", "sink", "prior", "qkv_bias",
+               "o_bias"), ("B", "S", "H", "NQ", "NKV", "D", "NB"), "template_s2.py", "s2", ref_s2,
+              lambda d: {"x": (d["B"], d["S"], d["H"]), "wqkv": (d["H"], (d["NQ"] + 2 * d["NKV"]) * d["D"]),
+                         "wo": (d["NQ"] * d["D"], d["H"]),
+                         "k_cache": (_s2_blocks(d)[1], d["NKV"], SWA_W, d["D"]),
+                         "v_cache": (_s2_blocks(d)[1], d["NKV"], SWA_W, d["D"]),
+                         "block_tables": (d["B"], _s2_blocks(d)[0]), "cos": (d["B"], d["S"], d["D"]),
+                         "sin": (d["B"], d["S"], d["D"]), "sink": (d["B"], d["NQ"]), "prior": (1, 1),
+                         "qkv_bias": (1, (d["NQ"] + 2 * d["NKV"]) * d["D"]), "o_bias": (1, d["H"])},
+              lambda n, d: d["H"] ** -0.5 if n == "wqkv" else (d["NQ"] * d["D"]) ** -0.5 if n == "wo" else 1.0, ("x",),
+              ((1, 128, 512, 4, 2, 64, 1), (2, 256, 576, 4, 1, 64, 2), (1, 256, 640, 8, 2, 64, 1)),
+              ("randn", "outlier"), _work_s2, make=_make_s2, dimref=True, inplace=("k_cache", "v_cache"),
+              dtypes={"block_tables": np.int32, "prior": np.int32, "cos": np.float32, "sin": np.float32,
+                      "sink": np.float32}),
+})
+
+PRODUCTION.update({
+    "d4": [(f"{m}_T{T}", (T, 1, H, I)) for (m, H, I) in
+           (("llama3_70b_tp8", 8192, 3584), ("qwen3_32b_tp8", 5120, 3200), ("deepseekv3_dense_tp16", 7168, 1152))
+           for T in (512, 1024)],
+    # gpt-oss (20b and 120b: H 2880, 64 q / 8 kv heads, D 64) per rank: TP8 8 q / 1 kv, TP4 16 q / 2 kv; chunked prefill of
+    # S new tokens with up to 1,024 cached ones
+    "s2": [(f"gptoss_tp{tp}_S{S}", (1, S, 2880, nq, nkv, 64, 8)) for (tp, nq, nkv) in ((8, 8, 1), (4, 16, 2))
+           for S in (256, 512, 1024)],
+})
 
 # ================================================================== L: Level-1 operations (9 Dec): one op per kernel at
 # prefill sizes of the same models (tokens T x hidden H / intermediate I per rank), bf16 in and out, every value regime;
@@ -1283,6 +1435,9 @@ def _mlp_ops(T, H, I):
 OPS = {
     "f1": lambda d, aff=None: _attn(d["BH"], d["S"], (d["S"] + 1) / 2, d["D"]),
     "s1": lambda d, aff=None: _attn(d["BH"], d["S"], min(d["W"], d["S"]), d["D"]),
+    "d4": lambda d, aff=None: (lambda t, e: (t, e + 2 * d["B"] * d["S"] * d["H"]))(*_mlp_ops(d["B"] * d["S"], d["H"], d["I"])),
+    "s2": lambda d, aff=None: (lambda n, BS, I: (n[0], n[1] + BS * I + 2 * BS * (d["NQ"] + d["NKV"]) * d["D"] + BS * d["H"]))(
+        _attn(d["B"] * d["NQ"], d["S"], SWA_W, d["D"]), d["B"] * d["S"], (d["NQ"] + 2 * d["NKV"]) * d["D"]),
     "f2": lambda d, aff=None: _attn(d["B"] * d["H"], d["T"], d["S"] + d["T"], d["D"]),
     "b1": lambda d, aff=None: _attn(d["B"] * d["H"], 1, d["S"], d["D"]),
     "b2": lambda d, aff=None: _attn(d["B"] * d["H"], 1, d["W"], d["D"]),
@@ -1334,9 +1489,12 @@ def build_task(family: str, label: str, dims: tuple, mode: str = "optimize") -> 
             cases.append({"name": f"reduced{i}_{r}", "dims": _d(f, rd), "regime": r, "seed": seed + 17 * i + len(cases)})
     cases.insert(0, cases.pop(0))  # visible = reduced0_randn
     prod = {"name": "production", "dims": d, "regime": "randn", "seed": seed + 999}
+    # the production shape under every other input regime, each its own seed: judged on the compiled program
+    prod_regimes = [{"name": f"production_{rg}", "dims": d, "regime": rg, "seed": (prod["seed"] + 1 + i) % 2**32}
+                    for i, rg in enumerate(sorted(set(f.regimes) - {prod["regime"]}))]
     aff = _draw(f, prod)[-1] if family == "f5" else f.workaff(d, np.random.default_rng(prod["seed"])) if f.workaff else None
     if f.recipe is not None:  # fp8 precision policy: each case is judged at 1.25 x the canonical recipe's error on it
-        for c in [*cases, prod]:
+        for c in [*cases, prod, *prod_regimes]:
             c["tol"], c["tol_rms"] = fp8_case_tol(family, c)
     return {
         "id": f"{family}-{label}",
@@ -1355,24 +1513,59 @@ def build_task(family: str, label: str, dims: tuple, mode: str = "optimize") -> 
         "target": "trn2",
         "cases": cases,  # cases[0] is the visible one (run tool); all reduced cases + production at submit
         "production": prod,
+        "production_regimes": prod_regimes,
         "roofline_ns": roofline_s(f, d) * 1e9,
         "physical_floor_ns": physical_floor_s(f, d, aff) * 1e9,
         "compute_floor_ns": compute_floor_s(f, d, aff) * 1e9,
+        "inplace": [f.inputs.index(n) for n in f.inplace],
         "floor_terms_ns": {k: v * 1e9 for k, v in floor_terms_s(f, d, aff).items()},
         "split": split_of(family, dims),
     }
 
 
+SAME_WORK_RTOL = 0.01  # two shapes of a family whose every floor term agrees this closely do the same work
+
+
+def same_work(a: dict, b: dict) -> bool:
+    """same family and every floor term within SAME_WORK_RTOL (a dimension the work never reads, e.g. b2's S)"""
+    ta, tb = a["floor_terms_ns"], b["floor_terms_ns"]
+    return a["family"] == b["family"] and all(abs(ta[k] - tb[k]) <= SAME_WORK_RTOL * max(ta[k], tb[k], 1e-9)
+                                              for k in ta)
+
+
+def _work_groups(ts: list[dict]) -> list[list[dict]]:
+    """one family's tasks grouped by same_work, closed transitively, in the order of their first member"""
+    groups: list[list[dict]] = []
+    for t in ts:
+        hit = [g for g in groups if any(same_work(t, u) for u in g)]
+        merged = [t] + [u for g in hit for u in g]
+        groups = [g for g in groups if g not in hit] + [merged]
+    return groups
+
+
 def all_tasks() -> list[dict]:
-    """every production shape as a task; every family holds out at least one shape (eval) and trains on at least one:
-    the hash split decides, and a family the hash leaves without one gets its highest-bucket shape as eval / its
-    lowest-bucket shape as train (deterministic)."""
+    """every production shape as a task, split by hash; shapes doing the same work share one split, the most held-out
+    of theirs (eval, then dev), so no train task repeats held-out work; every family holds out at least one shape
+    (eval) and trains on at least one, a family left without one giving its highest-bucket group to eval / its
+    lowest-bucket group to train (deterministic)."""
     out = [build_task(fam, lab, dims) for fam, rows in PRODUCTION.items() for lab, dims in rows]
+    order = {"eval": 0, "dev": 1, "train": 2}
     for fam in PRODUCTION:
         ts = sorted((t for t in out if t["family"] == fam), key=lambda t: _bucket(t["family"], t["production"]["dims"]))
-        if len(ts) >= 2:
-            if not any(t["split"] == "eval" for t in ts): ts[-1]["split"] = "eval"
-            if not any(t["split"] == "train" for t in ts): ts[0]["split"] = "train"
+        groups = _work_groups(ts)
+        for g in groups:
+            split = min((t["split"] for t in g), key=order.__getitem__)
+            for t in g:
+                t["split"] = split
+        if len(groups) >= 2:
+            first = lambda t: min(_bucket(u["family"], u["production"]["dims"]) for u in t)  # noqa: E731
+            by_bucket = sorted(groups, key=first)
+            if not any(t["split"] == "eval" for t in ts):
+                for t in by_bucket[-1]:
+                    t["split"] = "eval"
+            if not any(t["split"] == "train" for t in ts):
+                for t in by_bucket[0]:
+                    t["split"] = "train"
     return out
 
 

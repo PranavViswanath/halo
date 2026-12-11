@@ -91,6 +91,19 @@ def test_above_90_percent_of_the_limit_is_held_out_for_audit(frac, held):
     assert bool(g.get("quarantine")) == held and ("unscored" in g) == held and g["correct"]
 
 
+@pytest.mark.parametrize("frac,held", [(0.92, False), (0.96, False), (0.965, False), (0.975, True)])
+def test_beating_an_aws_kernel_near_the_limit_is_rewarded_not_held_out(frac, held):
+    g = score_v2({**TASK, "expert_ns": P / 0.88}, _res(P / frac))  # AWS at 0.88: the line is min(0.98, 1.1 x 0.88) = 0.968
+    assert bool(g.get("quarantine")) == held and g["correct"]
+    assert g["objective"] == (R_FAIL if held else pytest.approx(frac))
+
+
+def test_a_grader_failure_is_held_out_never_scored_as_the_kernels():
+    for stage in ("timeout", "harness", "crash"):
+        g = score_v2(TASK, {"stage": stage, "error": "x"})
+        assert g["unscored"].startswith(f"grader {stage}") and g["objective"] == R_FAIL
+
+
 def test_the_baseline_and_record_never_change_the_reward():
     a = score_v2(TASK, _res(200_000.0))["objective"]
     assert score_v2({**TASK, "expert_ns": 100_000.0}, _res(200_000.0))["objective"] == a

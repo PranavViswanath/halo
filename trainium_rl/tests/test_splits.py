@@ -2,13 +2,22 @@
 chip."""
 
 import json
+from pathlib import Path
 
 import pytest
+from datasets import load_from_disk
 
 from trainium_rl.emulator.chip_reward import bundle_chip_hash
 from trainium_rl.tasks.rows_v2 import PRECOMPUTE, build_rows_v2
 
 pytestmark = pytest.mark.cpu
+DATA = Path(__file__).resolve().parents[1] / "data"
+HELD_OUT = {"b3"}  # build_rl_dataset's default: probed, never trained
+
+
+def _committed(split):
+    with open(DATA / split / f"{split}.jsonl", encoding="utf8") as f:
+        return [json.loads(line) for line in f]
 
 
 def test_splits_are_disjoint_and_stamped_with_the_bundled_chip():
@@ -20,6 +29,37 @@ def test_splits_are_disjoint_and_stamped_with_the_bundled_chip():
     assert not prompts["train"] & (prompts["dev"] | prompts["eval"])
     chip = bundle_chip_hash()
     assert {json.loads(r["answer"])["chip_hash"] for rs in rows.values() for r in rs} == {chip}
+
+
+def test_the_committed_splits_are_what_the_code_builds_today():
+    for split in ("train", "dev", "eval"):
+        built = {r["task_id"]: r for r in build_rows_v2(split, [str(PRECOMPUTE)])}
+        committed = {r["task_id"]: r for r in _committed(split)}
+        assert committed.keys() == built.keys(), (split, committed.keys() ^ built.keys())
+        stale = [i for i in built if committed[i] != built[i]]
+        assert not stale, f"{split}: rows differ from the code (rebuild with trainium_rl.tasks.dataset): {stale[:5]}"
+
+
+def test_the_rl_dataset_trains_on_train_only_and_probes_dev_plus_the_held_out_family():
+    ds = load_from_disk(str(DATA / "rl"))
+    train = {r["task_id"] for r in _committed("train")}
+    dev = {r["task_id"] for r in _committed("dev")}
+    held = {r["task_id"] for r in _committed("train") if r["family"] in HELD_OUT}
+    assert set(ds["train"]["task_id"]) == train - held
+    assert set(ds["test"]["task_id"]) == dev | held
+    assert not {r["family"] for r in ds["train"]} & HELD_OUT
+
+
+def test_no_train_task_does_the_same_work_as_a_dev_or_eval_task():
+    """a near-duplicate: same family and every floor term within 1% (a dimension the work never reads, e.g. b2's S)"""
+    tasks = {s: [json.loads(r["answer"]) for r in _committed(s)] for s in ("train", "dev", "eval")}
+
+    def same(a, b):
+        ta, tb = a["floor_terms_ns"], b["floor_terms_ns"]
+        return a["family"] == b["family"] and all(abs(ta[k] - tb[k]) <= 0.01 * max(ta[k], tb[k], 1e-9) for k in ta)
+
+    dups = [(a["id"], b["id"]) for a in tasks["train"] for b in tasks["dev"] + tasks["eval"] if same(a, b)]
+    assert not dups, dups
 
 
 if __name__ == "__main__":

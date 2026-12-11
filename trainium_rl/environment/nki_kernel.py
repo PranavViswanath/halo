@@ -26,13 +26,11 @@ from halo.environments.tools.accounting import MAGNITUDE_WHY
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolParameter
 from trainium_rl.emulator.chip_reward import verify_chip_runtime
 from trainium_rl.environment.api_card import CONTRACT, HARDWARE, docs, index
-from trainium_rl.grader.grade import R_FAIL, grade, warm_numba_cache
-from trainium_rl.tasks.rows_v2 import PRECOMPUTE, load_tasks_v2
+from trainium_rl.grader.grade import R_FAIL, grade, verify_engine_cache
 
 logger = logging.getLogger(__name__)
 
 DOCS_TOOL, RUN_TOOL, SUBMIT_TOOL = "docs", "run_kernel", "submit_kernel"
-WARM_TASK = "f5-qwen3_30b_ep_T32"  # its starting kernel compiles the chip's fast engine into the per-host numba cache
 MAX_FEEDBACK_CHARS = 2000
 
 
@@ -40,7 +38,9 @@ def build_system_prompt() -> str:
     return (
         f"{CONTRACT}\n\n{HARDWARE}\n\nTools: {DOCS_TOOL}(topic) returns AWS's full reference for any entry or guide; "
         f"{RUN_TOOL}(kernel) checks a draft on the visible case and times it at the production shape; "
-        f"{SUBMIT_TOOL}(kernel) submits once and ends the task.\n\n{index()}"
+        f"{SUBMIT_TOOL}(kernel) submits once and ends the task. Each of your replies is one turn and the turns are "
+        f"few: every tool result says how many turns and runs are left, and only a kernel sent with {SUBMIT_TOOL} "
+        f"before the last turn ends is scored.\n\n{index()}"
     )
 
 
@@ -177,7 +177,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
         require_int(type(self).__name__, ge=1, max_runs=max_runs)
         require_finite(type(self).__name__, ge=0, why=MAGNITUDE_WHY, submission_reward=submission_reward)
         verify_chip_runtime()
-        warm_numba_cache(load_tasks_v2("train", [str(PRECOMPUTE)], {WARM_TASK})[0])
+        verify_engine_cache()  # built once per host before the run (python -m trainium_rl.grader.warm), never per instance
         registry = NativeToolRegistry()
         registry.register(
             NativeTool(
@@ -186,7 +186,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
                 "fori_loop), 'guide' for the architecture and programming guides, '<guide>#<n>' for a section, "
                 "'<topic>@<page>' to continue a long entry.",
                 parameters=[ToolParameter(name="topic", type="string", description="an entry or guide name")],
-                handler=docs,
+                handler=self._docs,
             )
         )
         registry.register(
@@ -207,6 +207,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
             )
         )
         self.submission_reward = submission_reward
+        self.max_runs = max_runs
         super().__init__(
             tool_registry=registry,
             system_prompt=system_prompt or build_system_prompt(),
@@ -231,12 +232,33 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
             raise ValueError("kernel tools called outside an active episode")
         return trajectory.info["_task"]
 
+    def _budget_note(self) -> str:
+        """turns and runs left after the current turn (its assistant message is recorded before its tools run)"""
+        trajectory = self.active_trajectory()
+        turns_left = self.max_turns - trajectory.num_turns
+        runs_left = self.max_runs - trajectory.info.get("_runs", 0)
+        if turns_left <= 0:
+            return ""
+        if turns_left == 1:
+            return (f"\n\n[LAST TURN NEXT: call {SUBMIT_TOOL} with your best correct kernel in your next reply; the episode "
+                    f"ends after it and nothing else is scored.]")
+        return f"\n\n[{turns_left} turns left, {runs_left} {RUN_TOOL} calls left; only {SUBMIT_TOOL} is scored.]"
+
+    def _docs(self, topic: str) -> str:
+        return docs(topic) + self._budget_note()
+
     def _run(self, kernel: str) -> str:
-        return format_feedback(grade(self._task(), kernel, mode="run"))
+        trajectory = self.active_trajectory()
+        trajectory.info["_runs"] = trajectory.info.get("_runs", 0) + 1
+        return format_feedback(grade(self._task(), kernel, mode="run")) + self._budget_note()
 
     def _submit(self, kernel: str) -> str:
         trajectory = self.active_trajectory()
-        result = grade(self._task(), kernel, mode="submit")
+        try:
+            result = grade(self._task(), kernel, mode="submit")
+        except Exception as e:  # noqa: BLE001 - the grader's infrastructure failed, not the kernel: held out of the update
+            logger.exception("grader failed on task %s", self._task()["id"])
+            result = {"correct": False, "objective": R_FAIL, "unscored": f"grader error: {type(e).__name__}: {e}"[:300]}
         trajectory.info["grade"] = {
             k: result.get(k)
             for k in ("correct", "objective", "pct_physical_limit", "speedup", "pred_ns", "baseline_ns", "record_ns", "new_record",
@@ -254,11 +276,12 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
             trajectory.info[EPISODE_INVALID_REASON_KEY] = result["unscored"]
             trajectory.info["alarm_class"] = alarm_class(result["unscored"])
             _log_alarm(self._task(), kernel, result["unscored"])
-            return "submitted: correct on every hidden case.\n" + format_feedback(result)
+            verdict = "correct on every hidden case; latency not scored" if result.get("correct") else "not scored"
+            return f"submitted: {verdict} (the grader's gap, not the kernel's).\n" + format_feedback(result)
         if result["correct"]:
             return (
                 f"submitted: correct on every hidden case; predicted {result['pred_ns']:.0f} ns = "
-                f"{result['pct_physical_limit']:.1f}% of the physical limit ({result['physical_floor_ns']:.0f} ns)"
+                f"{result['pct_physical_limit']:.1f}% of the physical limit ({result['limit_ns']:.0f} ns)"
                 + (f", {result['speedup']:.2f}x the baseline kernel" if result.get("speedup") else "")
             )
         return "submitted: incorrect.\n" + format_feedback(result)

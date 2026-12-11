@@ -14,7 +14,7 @@ import neuronxcc
 import nki
 
 from trainium_rl.emulator.chip_reward import bundle_chip_hash, find_bundle_faults, verify_chip_runtime
-from trainium_rl.grader.grade import grade
+from trainium_rl.grader.grade import grade, warm_numba_cache
 from trainium_rl.grader.scoring import GPSIMD_AUDIT
 from trainium_rl.tasks.rows_v2 import PRECOMPUTE, load_tasks_v2
 
@@ -38,6 +38,7 @@ def main() -> int:
         return 1
     want = sys.argv[1] if len(sys.argv) > 1 else "f7-gptoss_tp8_S2048"
     task = next(t for split in ("train", "dev", "eval") for t in load_tasks_v2(split, [str(PRECOMPUTE)], {want}))
+    warm_numba_cache([task])  # a clean image holds no engine cache: built once here, as the launch does per host
     t0 = time.time()
     res = grade(task, task["template"], "submit")  # the reward's own path: lint, sandbox, simulate, compile, chip
     g = res

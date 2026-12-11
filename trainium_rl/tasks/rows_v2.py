@@ -90,12 +90,17 @@ def load_tasks_v2(split: str, precompute_paths: list[str], task_ids: set[str] | 
         if r.get("error") or not r.get("template_ok") or not r.get("template_ns"):
             logger.warning(f"dropping {t['id']}: {r.get('error') or 'template incorrect or not timed'}")
             continue
+        if r.get("template_chip_mismatch") or r.get("template_undefined"):
+            # the starting kernel fails the grader's own compiled-program checks: the task as posed is broken
+            logger.warning(f"dropping {t['id']}: the starting kernel fails on the compiled program: "
+                           f"{r.get('template_chip_mismatch') or r.get('template_undefined')}")
+            continue
         # the grader's per-process address-space limit: twice the cap the baselines ran under, so a kernel is never failed
         # for the emulator's own memory and a variant has headroom
         out.append({**t, "chip_hash": chip, "memory_limit_mb": MEMORY_HEADROOM * r["as_limit_mb"], "template_ns": r["template_ns"], "expert_ns": r.get("expert_ns"), "expert_alarm": r.get("expert_alarm"),
                     "template_perf_sim_ns": r.get("template_perf_sim_ns"),
                     # the template's own grading seconds on the grading box (hidden cases + chip): sizes the grader timeout
-                    "template_score_sec": float(r.get("template_hidden_sec") or 0.0) + float(r.get("template_emulate_sec") or 0.0)})
+                    "template_score_sec": float(r.get("template_regimes_sec") or 0.0) + float(r.get("template_emulate_sec") or 0.0)})
     return out
 
 

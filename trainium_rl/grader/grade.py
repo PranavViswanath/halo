@@ -1,21 +1,29 @@
 """Grade a model-written kernel: lint, then a sandboxed subprocess that simulates and checks every case and times the
 compiled program on the digital Trainium2 bundle, then scoring.score_v2."""
 
+import fcntl
 import functools
+import hashlib
 import json
 import logging
 import os
+import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import llvmlite.binding as llvm
 import numba
 
-from halo.env import env_str
+from halo.env import env_int, env_str
 from halo.environments.sandbox.factory import build_sandbox, warn_if_unisolated
 from halo.environments.sandbox.results import SandboxInfraError
+from halo.hardware import available_cpu_count
 from trainium_rl.emulator.chip_reward import bundle_chip_hash
 from trainium_rl.grader.scoring import (  # noqa: F401 - R_FAIL, score_v2: the environment's and tests' import path
     R_FAIL,
@@ -45,15 +53,52 @@ CHIP_BUNDLE = str(Path(__file__).resolve().parents[1] / "emulator" / "chipbundle
 # (numba refuses a read-only cache) before the chip loads, instead of re-JITting the engine (~100 s of every grade)
 NUMBA_SEED = str(Path(__file__).resolve().parents[1] / "emulator" / "numba_cache")
 STAMP = "engine_stamp.json"  # in NUMBA_SEED: engine_stamp() of the grader that built it
+# grades running at once on this host, across every rollout process: each grade's chip runs its phase and corner pools
+# on CORES_PER_GRADE processes (pinned in LAUNCHER; unpinned, the chip sizes them from the host's CPU count, up to 32),
+# so the host's CPUs / CORES_PER_GRADE grades keep each one on dedicated cores; TRL_GRADE_SLOTS overrides
+CORES_PER_GRADE = 8
+# per-process reservations that grow with the host's core count (BLAS threads, glibc malloc arenas) pinned, so a grade's
+# address space (its memory_limit_mb cap) is the same on a 22-core laptop and a 192-core host
+GRADE_ENV = {"HALO_SIM_WORKERS": str(CORES_PER_GRADE - 1), "HALO_CORNER_WORKERS": str(CORES_PER_GRADE),
+             "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "MALLOC_ARENA_MAX": "2"}
+SLOT_DIR = Path(tempfile.gettempdir()) / "trl_grade_slots"
+SLOT_POLL_S = 0.5
 LAUNCHER = (
-    "import os, shutil, tempfile\nos.environ['NEURON_LOGICAL_NC_CONFIG'] = '2'\nos.environ['NEURON_PLATFORM_TARGET_OVERRIDE'] = 'trn2'\n"
+    "import ctypes, os, shutil, tempfile\nos.environ['NEURON_LOGICAL_NC_CONFIG'] = '2'\nos.environ['NEURON_PLATFORM_TARGET_OVERRIDE'] = 'trn2'\n"
+    # glibc reads MALLOC_ARENA_MAX at process start only: this process sets its own arena cap (M_ARENA_MAX = -8)
+    "ctypes.CDLL('libc.so.6').mallopt(-8, 2)\n"
     f"os.environ['HALO_CHIP_BUNDLE'] = {CHIP_BUNDLE!r}\n"
+    f"os.environ.update({GRADE_ENV!r})\n"
     f"if os.path.isdir({NUMBA_SEED!r}):\n"
     "    d = os.path.join(tempfile.mkdtemp(prefix='nbc_'), 'c')\n"
     f"    shutil.copytree({NUMBA_SEED!r}, d)\n"
     "    os.environ['NUMBA_CACHE_DIR'] = d\n"
     "from trainium_rl.grader.run_kernel import main\nmain()\n"
 )
+
+
+
+
+@contextmanager
+def _grade_slot() -> Iterator[None]:
+    """Hold one of the host's grade slots (an flock'd file each, shared by every process on the host) for the block;
+    waits for a free one, so the grader's timeout starts only once the grade has its cores."""
+    n = env_int("TRL_GRADE_SLOTS", None) or max(1, available_cpu_count() // CORES_PER_GRADE)
+    SLOT_DIR.mkdir(exist_ok=True)
+    while True:
+        for i in range(n):
+            f = open(SLOT_DIR / f"{i}.lock", "w")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                f.close()
+                continue
+            try:
+                yield
+            finally:
+                f.close()  # releases the lock
+            return
+        time.sleep(SLOT_POLL_S)
 
 
 @functools.cache
@@ -74,26 +119,36 @@ def _sources() -> dict[str, str]:
 
 def execute(kernel_src: str, task: dict, cases: list[dict], compile_: bool = True, timeout: int = 240) -> dict:
     """Raises SandboxInfraError when the backend, not the kernel, failed, so the episode leaves the GRPO baseline."""
+    # the result line carries a fresh nonce the kernel cannot read: a kernel that prints a forged result line and then
+    # kills its interpreter before the grader reports cannot pass it off as the verdict
+    nonce = secrets.token_hex(16)
     req = json.dumps(
-        {"kernel_src": kernel_src, "task": task, "cases": cases, "compile": compile_, "stop_on_fail": True}
+        {"kernel_src": kernel_src, "task": task, "cases": cases, "compile": compile_, "stop_on_fail": True, "nonce": nonce}
     )
-    r = _sandbox(task["memory_limit_mb"]).run(LAUNCHER, stdin=req, timeout=timeout, language="python", files=_sources())
+    with _grade_slot():
+        r = _sandbox(task["memory_limit_mb"]).run(LAUNCHER, stdin=req, timeout=timeout, language="python", files=_sources())
     if r.error:
         raise SandboxInfraError(f"grader sandbox failed: {r.error}")
     if r.timed_out:
         return {"stage": "timeout", "error": f"kernel run exceeded {timeout} s"}
-    marker = r.stdout.rfind("@@RESULT@@")
+    tag = f"@@RESULT@@{nonce}"
+    marker = r.stdout.rfind(tag)
     if marker < 0:
         return {"stage": "crash", "error": (r.error or r.agent_fault or r.stderr or r.stdout)[-1500:]}
-    return json.loads(r.stdout[marker + len("@@RESULT@@") :])
+    return json.loads(r.stdout[marker + len(tag) :].split("\n", 1)[0])
 
 
 @functools.cache
 def engine_stamp() -> dict:
-    """What a compiled chip engine is valid for: the chip bundle's hash, numba, and this host's CPU (llvm's name and
-    feature set, which numba compiles for)."""
+    """What a compiled chip engine is valid for: the chip bundle's hash, numba, this host's CPU (llvm's name and feature
+    set, which numba compiles for) and the chip sources' modification times and sizes, which numba's cache index checks:
+    a fresh checkout or copy of the same bundle invalidates every entry, and each grade would recompile the engine."""
+    h = hashlib.sha256()
+    for p in sorted(Path(CHIP_BUNDLE).rglob("*.py")):
+        st = p.stat()
+        h.update(f"{p.relative_to(CHIP_BUNDLE)}|{st.st_mtime_ns}|{st.st_size}\n".encode())
     return {"chip": bundle_chip_hash(), "numba": numba.__version__, "cpu": llvm.get_host_cpu_name(),
-            "cpu_features": llvm.get_host_cpu_features().flatten()}
+            "cpu_features": llvm.get_host_cpu_features().flatten(), "sources": h.hexdigest()}
 
 
 def _seed_stamp() -> dict | None:
@@ -104,41 +159,45 @@ def _seed_stamp() -> dict | None:
         return None
 
 
-def check_engine_cache() -> None:
-    """Refuse a compiled chip engine built for another chip, numba or CPU: a grade never runs a stale engine."""
-    if not Path(NUMBA_SEED).is_dir():
-        return  # no cache: every grade compiles the engine itself (slow, never stale)
-    got = _seed_stamp()
+def verify_engine_cache() -> None:
+    """Refuse to grade without a compiled chip engine stamped for this chip, numba, CPU and chip sources: a stale or
+    missing one makes every grade recompile the engine (minutes) or run one built for another chip."""
+    got = _seed_stamp() if Path(NUMBA_SEED).is_dir() else None
     if got != engine_stamp():
         raise RuntimeError(f"the chip engine cache {NUMBA_SEED} was built for {got}, this grader is {engine_stamp()}: "
-                           "rebuild it (warm_numba_cache) before grading")
+                           "rebuild it (python -m trainium_rl.grader.warm) before grading")
 
 
-def warm_numba_cache(task: dict) -> None:
-    """Compile the chip's fast engine into NUMBA_SEED by grading the task's starting kernel once outside the jail, unless
-    a cache stamped for this chip, numba and CPU is already there (a cache stamped otherwise is rebuilt)."""
-    if Path(NUMBA_SEED).is_dir():
-        if _seed_stamp() == engine_stamp():
-            return
-        logger.warning(f"rebuilding the chip engine cache: built for {_seed_stamp()}, this grader is {engine_stamp()}")
-        shutil.rmtree(NUMBA_SEED)
-    tmp = NUMBA_SEED + ".building"
-    shutil.rmtree(tmp, ignore_errors=True)
-    req = json.dumps({"kernel_src": task["template"], "task": task, "cases": [task["production"]], "compile": True})
-    env = {**os.environ, "NUMBA_CACHE_DIR": tmp, "NEURON_LOGICAL_NC_CONFIG": "2", "NEURON_PLATFORM_TARGET_OVERRIDE": "trn2",
-           "HALO_CHIP_BUNDLE": CHIP_BUNDLE, "PYTHONPATH": str(REPO_ROOT)}
-    r = subprocess.run([sys.executable, "-m", "trainium_rl.grader.run_kernel"], input=req, text=True, capture_output=True,
-                       env=env, cwd=str(REPO_ROOT), timeout=1800)
-    if "@@RESULT@@" not in r.stdout or not Path(tmp).is_dir():
-        raise RuntimeError(f"warming the chip's numba cache failed: {(r.stderr or r.stdout)[-800:]}")
-    with open(Path(tmp) / STAMP, "w", encoding="utf8") as f:
-        json.dump(engine_stamp(), f)
-    os.replace(tmp, NUMBA_SEED)
+def warm_numba_cache(tasks: list[dict]) -> None:
+    """Compile the chip's fast engine into NUMBA_SEED by grading each task's starting kernel once outside the jail (each
+    family exercises its own engine paths), unless a cache stamped for this grader is there. Processes warming at once
+    take turns on a file lock: the first builds, the rest find it stamped."""
+    with open(NUMBA_SEED + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if Path(NUMBA_SEED).is_dir():
+            if _seed_stamp() == engine_stamp():
+                return
+            logger.warning(f"rebuilding the chip engine cache: built for {_seed_stamp()}, this grader is {engine_stamp()}")
+            shutil.rmtree(NUMBA_SEED)
+        tmp = tempfile.mkdtemp(prefix="numba_cache.", dir=str(Path(NUMBA_SEED).parent))
+        env = {**os.environ, **GRADE_ENV, "NUMBA_CACHE_DIR": tmp, "NEURON_LOGICAL_NC_CONFIG": "2",
+               "NEURON_PLATFORM_TARGET_OVERRIDE": "trn2", "HALO_CHIP_BUNDLE": CHIP_BUNDLE, "PYTHONPATH": str(REPO_ROOT)}
+        for task in tasks:
+            req = json.dumps({"kernel_src": task["template"], "task": task, "cases": [task["production"]], "compile": True})
+            r = subprocess.run([sys.executable, "-m", "trainium_rl.grader.run_kernel"], input=req, text=True,
+                               capture_output=True, env=env, cwd=str(REPO_ROOT), timeout=1800)
+            if "@@RESULT@@" not in r.stdout:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise RuntimeError(f"warming the chip's numba cache on {task['id']} failed: {(r.stderr or r.stdout)[-800:]}")
+            logger.info(f"chip engine warmed on {task['id']}")
+        with open(Path(tmp) / STAMP, "w", encoding="utf8") as f:
+            json.dump(engine_stamp(), f)
+        os.replace(tmp, NUMBA_SEED)
 
 
 def grade(task: dict, kernel_src: str, mode: str = "submit") -> dict:
     """mode 'run' checks the visible case only (the model's tool); 'submit' checks every case (the reward)."""
     if env_str("HALO_BRACKETS"):
         raise RuntimeError("HALO_BRACKETS pins registry brackets for sensitivity runs; the reward averages them: unset it")
-    check_engine_cache()
+    verify_engine_cache()
     return grade_v2(task, kernel_src, mode, execute)

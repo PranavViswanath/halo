@@ -30,6 +30,7 @@ from nkilib.core.rmsnorm.rmsnorm_quant import RmsNormQuantKernelArgs, rmsnorm_qu
 from nkilib.core.utils.common_types import (ActFnType, ComputationMode, ExpertAffinityScaleMode, NormType,
                                             QuantizationType, RouterActFnType)
 from nkilib.core.utils.logging import Logger
+from nkilib.experimental.attention.swa_fused_cte import swa_fused_cte
 
 import nki.isa as nisa
 import nki.language as nl
@@ -143,17 +144,18 @@ def _c2_expert(d):
                ("derive", lambda p: _blocks(p[3], 128)[1])]
 
 
-def _c1_expert(d, pre_norm=True):
+def _c1_expert(d, pre_norm=True, column_tiling=False):
     """pre_norm: softmax over all experts, top-K, renormalized (ACT1); else top-K, then softmax over the K (ACT2). Both
-    equal the task's softmax over the top-K logits."""
+    equal the task's softmax over the top-K logits. The raw logits are not a task output, so they are not stored
+    (skip_store_router_logits); column_tiling is the library's small-T option."""
     T, E = d["T"], d["E"]
 
     def k(x, w):
-        logits = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.shared_hbm)
         aff = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.shared_hbm)
         idx = nl.ndarray((T, 8), dtype=nl.int32, buffer=nl.shared_hbm)
-        r = router_topk.func(x, w, None, logits, aff, idx, RouterActFnType.SOFTMAX, 8, 1, 1,
-                             router_pre_norm=pre_norm, norm_topk_prob=pre_norm)
+        r = router_topk.func(x, w, None, None, aff, idx, RouterActFnType.SOFTMAX, 8, 1, 1,
+                             router_pre_norm=pre_norm, norm_topk_prob=pre_norm, use_column_tiling=column_tiling,
+                             skip_store_router_logits=True)
         return r[2], r[1]
     return k
 
@@ -281,10 +283,19 @@ def expert(task):
             expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE)),             [("derive", lambda p: p[3].astype(np.float32))]
     if f == "f8":
         return _f8_expert(d), [np.ones((1, d["B"], d["NQ"], 1), np.uint8), np.full((d["B"], 1), d["S"], np.float32)]
+    if f == "d4":
+        raise NotImplementedError("the NKI Library MLP takes FP8 in token-generation mode only ('FP8 quantization (static and "
+                                  "row-wise, TKG mode only)'): no AWS kernel for fp8 MLP prefill; the baseline is the task "
+                                  "template (grader baseline_ns fallback)")
     if f in ("l1", "l2", "l3", "l4", "l5", "l6"):
         raise NotImplementedError("no NKI Library core kernel takes this Level-1 op alone at a [T, N] layout (core/ fuses "
                                   "add / SiLU / softmax / RMSNorm / GEMM into qkv, mlp, attention and rmsnorm_quant): "
                                   "the baseline is the task template (grader baseline_ns fallback)")
+    if f == "s2":  # AWS's fused gpt-oss SWA block: it returns (out, k_cache, v_cache), the caches updated in place; the
+        # grader judges the caches as the kernel's in-place inputs (task "inplace"), so only out is returned here
+        return (lambda x, wqkv, wo, kc, vc, bt, cos, sin, sink, prior, qb, ob: swa_fused_cte.func(
+            x, wqkv, wo, kc, vc, bt, cos, sin, sink, prior, qb, ob, scale=d["D"] ** -0.5, sliding_window=v2.SWA_W,
+            block_size=v2.SWA_W, num_q_heads=d["NQ"], num_kv_heads=d["NKV"], d_head=d["D"])[0]), []
     if f == "s1":  # attention_cte takes scale 1 with a sliding window: q arrives pre-scaled
         return (lambda q, k, v, sink: attention_cte.func(q, k, v, scale=1.0, causal_mask=True, sink=sink,
                                                          sliding_window=d["W"])), []
@@ -303,17 +314,20 @@ def expert_variants(task):
                      np.ones((1, d["B"], d["H"], 1), np.uint8), np.full((d["B"], 1), W, np.float32),
                      np.full((d["B"], 1), 1, np.float32)]))
     if f == "c1":
-        out.append(("top-K then softmax (ACT2)", _c1_expert(d, pre_norm=False), []))
+        out += [("top-K then softmax (ACT2)", _c1_expert(d, pre_norm=False), []),
+                ("ACT1, column tiling", _c1_expert(d, column_tiling=True), []),
+                ("ACT2, column tiling", _c1_expert(d, pre_norm=False, column_tiling=True), [])]
     return out
 
 
-def extra_inputs(task, extra):
-    """the expert's extra inputs: fixed arrays, or ("derive", fn) entries built from the production inputs (routing
-    metadata, padded copies in the library's layout: host-side preparation the NKI Library's contract takes as given)"""
+def extra_inputs(task, extra, inputs=None):
+    """the expert's extra inputs: fixed arrays, or ("derive", fn) entries built from the case's own inputs (routing
+    metadata, padded copies in the library's layout: host-side preparation the NKI Library's contract takes as given);
+    ``inputs`` defaults to the production case's"""
     if not any(isinstance(e, tuple) for e in extra):
-        return extra
-    prod = v2.build_case(task, task["production"])[0]
-    return [e[1](prod) if isinstance(e, tuple) else e for e in extra]
+        return list(extra)
+    inputs = v2.build_case(task, task["production"])[0] if inputs is None else inputs
+    return [e[1](inputs) if isinstance(e, tuple) else e for e in extra]
 
 
 def _source_digest(*roots) -> str:
@@ -347,7 +361,8 @@ def precompute(task):
     for case in [*task["cases"], task["production"]]:
         args, ref = v2.build_case(task, case)
         t0 = time.time()
-        out = nki.simulate(K)[RK.LNC](*args)   # the launch grid the grader simulates every candidate on (run_kernel.run)
+        run_args = [a.copy() for a in args]    # the launch grid and in-place outputs the grader judges (run_kernel.run)
+        out = RK.with_inplace(nki.simulate(K)[RK.LNC](*run_args), run_args, task["inplace"])
         j = RK.judge(task, case, out, ref, args)
         errs[case["name"]] = [j["relerr"], round(time.time() - t0, 1), j["ok"]]
     row["template_relerr"] = errs
@@ -357,21 +372,17 @@ def precompute(task):
     # timed on the production case's own inputs and judged there, as the grader times a candidate (run_kernel.run):
     # placeholder values (all ones) send data-dependent programs (positions, routing, block tables) down other paths
     pargs, pref = v2.build_case(task, task["production"])
+    # timed, then judged under every production input regime on the compiled program: the grader's path (run_kernel.run)
     tpl = RK.compile_and_emulate(K, args, production=(K, pargs), check=lambda o: RK.judge(task, task["production"], o, pref, pargs),
-                                 src=task["template"])
+                                 src=task["template"], regimes=RK.production_regime_checks(task), inplace=tuple(task["inplace"]))
     row.update(chip_hash=(tpl.get("chip") or {}).get("chip_hash"), template_ns=tpl.get("pred_ns"), template_perf_sim_ns=tpl.get("perf_sim_ns"),
                template_alarm=tpl.get("alarm"), template_compile_sec=tpl.get("compile_sec"),
                template_compile_error=tpl.get("compile_error"), template_compile_cache_hit=tpl.get("compile_cache_hit"),
-               template_emulate_sec=tpl.get("emulate_sec"),
+               template_emulate_sec=tpl.get("emulate_sec"), template_regimes_sec=tpl.get("compiled_regimes_sec"),
                template_undefined={k: str(tpl[k])[:300] for k in ("race", "uninitialized_read", "out_of_bounds",
                                                                   "nondeterministic_output") if tpl.get(k)} or None,
                template_chip_mismatch=tpl.get("chip_mismatch"), template_engine=(tpl.get("chip") or {}).get("engine"), template_corners=(tpl.get("chip") or {}).get("corner_totals"), template_profile=(tpl.get("chip") or {}).get("profile"),
                template_held_out=tpl.get("held_out"))
-    # every hidden case judged on its own compiled program, as the grader judges a candidate (run_kernel.run): {} = all pass
-    hidden = [c for c in task["cases"] if c["name"] != "production"]
-    t0 = time.time()
-    row["template_hidden"] = RK.check_compiled_cases(K, task, hidden, src=task["template"]) if hidden else {}
-    row["template_hidden_sec"] = round(time.time() - t0, 1)
     try:
         variants = expert_variants(task)
     except NotImplementedError as e:  # no AWS kernel for this family: the template is the baseline, the row stands
@@ -382,26 +393,36 @@ def precompute(task):
         epargs = pargs + extra_inputs(task, extra)
         unjudged = {}
 
-        def expert_check(o, unjudged=unjudged):
-            """AWS's kernel judged on the production case like the template: a wrong output = the chip computing AWS's own
-            kernel wrong (the strongest end-to-end check of its semantics). An output in another layout than the task's (a
-            padding row, a fused second output) cannot be compared: recorded as unjudged, never as a mismatch."""
+        def expert_judge(task, case, o, ref, a, unjudged=unjudged):
+            """AWS's kernel judged like the template: a wrong output = the chip computing AWS's own kernel wrong (the
+            strongest end-to-end check of its semantics). An output in another layout than the task's (a padding row, a
+            fused second output) cannot be compared: recorded as unjudged, never as a mismatch."""
             try:
-                return RK.judge(task, task["production"], o, pref, pargs)
+                return RK.judge(task, case, o, ref, a)
             except ValueError as e:
                 unjudged["why"] = str(e)[:200]
                 return {"ok": True}
-        ex = RK.compile_and_emulate(E, args + extra_inputs(task, extra), production=(E, epargs), check=expert_check,
-                                    src=_expert_src(task) + "|" + name)
+        # a regime whose host-prepared metadata takes another shape (routing-sized buffers) cannot run on the program
+        # compiled for the production routing: unjudged for AWS's kernel, never an alarm against it
+        prod_shapes = [np.shape(e) for e in extra_inputs(task, extra)]
+        regimes, skipped = [], []
+        for c, a, chk in RK.production_regime_checks(task, expert_judge, lambda a, extra=extra: extra_inputs(task, extra, a)):
+            (regimes if [np.shape(x) for x in a[len(args):]] == prod_shapes else skipped).append((c, a, chk))
+        ex = RK.compile_and_emulate(E, args + extra_inputs(task, extra), production=(E, epargs),
+                                    check=lambda o: expert_judge(task, task["production"], o, pref, pargs),
+                                    src=_expert_src(task) + "|" + name, inplace=tuple(task["inplace"]), regimes=regimes)
+        ex["regimes_unjudged"] = [c["name"] for c, _, _ in skipped]
         timed.append((name, ex, unjudged.get("why")))
-    ok = [v for v in timed if v[1].get("pred_ns") and not v[1].get("chip_mismatch")]
+    # a variant counts only when correct and well-defined on every production regime of the compiled program
+    bad_keys = ("chip_mismatch", "held_out", "alarm", "race", "uninitialized_read", "out_of_bounds", "nondeterministic_output")
+    ok = [v for v in timed if v[1].get("pred_ns") and not any(v[1].get(k) for k in bad_keys)]
     name, ex, why = min(ok, key=lambda v: v[1]["pred_ns"]) if ok else timed[0]
     row.update(expert_variant=name, expert_variants={n: e.get("pred_ns") for n, e, _ in timed},
                expert_ns=ex.get("pred_ns"), expert_perf_sim_ns=ex.get("perf_sim_ns"), expert_alarm=ex.get("alarm"),
                expert_compile_sec=ex.get("compile_sec"), expert_compile_cache_hit=ex.get("compile_cache_hit"),
                expert_emulate_sec=ex.get("emulate_sec"), expert_chip_mismatch=ex.get("chip_mismatch"),
                expert_unjudged=why, expert_engine=(ex.get("chip") or {}).get("engine"), expert_corners=(ex.get("chip") or {}).get("corner_totals"), expert_profile=(ex.get("chip") or {}).get("profile"),
-               expert_held_out=ex.get("held_out"),
+               expert_held_out=ex.get("held_out"), expert_regimes_unjudged=ex.get("regimes_unjudged") or None,
                expert_compile_error=ex.get("compile_error"),
                expert_undefined={k: str(ex[k])[:300] for k in ("race", "uninitialized_read", "out_of_bounds",
                                                                "nondeterministic_output") if ex.get(k)} or None)

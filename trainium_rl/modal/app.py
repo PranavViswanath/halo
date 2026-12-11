@@ -16,8 +16,12 @@ import modal
 HALO_TAG = "1.3.0"
 VOLUME_ROOT = "/mnt/trl"
 SERVE_MODEL = os.environ.get("TRL_SERVE_MODEL", "unsloth/gpt-oss-20b-BF16")
+SERVE_REPLICAS = int(os.environ.get("TRL_SERVE_REPLICAS", "1"))  # H100s behind the one URL, read at deploy
 SFT_TIMEOUT_S = 3 * 3600
 SERVE_TIMEOUT_S = 2 * 3600
+# the vLLM image's own PYTHONPATH (Halo's server patches): cleared in the image, where it hides Modal's runtime packages,
+# and handed to the vllm process alone
+VLLM_PYTHONPATH = "/opt/vllm_patches:/opt/nccl_compat"
 
 app = modal.App("trainium-rl")
 volume = modal.Volume.from_name("trainium-rl", create_if_missing=True, version=2)
@@ -37,7 +41,8 @@ train_image = (
 serve_image = (
     modal.Image.from_registry(f"public.ecr.aws/whitecircle/halo:vllm-0.32.0-{HALO_TAG}")
     .entrypoint([])
-    .env({**cache_env, "VLLM_ENFORCE_STRICT_TOOL_CALLING": "0"})
+    .run_commands("ln -sf \"$(command -v python3)\" /usr/local/bin/python")  # Modal reads the Python version off `python`
+    .env({**cache_env, "VLLM_ENFORCE_STRICT_TOOL_CALLING": "0", "PYTHONPATH": ""})
     .add_local_file("jinja-templates/gpt-oss/gpt-oss-harmony.jinja", "/templates/gpt-oss-harmony.jinja")
 )
 
@@ -67,7 +72,7 @@ def sft(config: str, run: str, extra: str = "") -> None:
     secrets=[hf_secret],
     timeout=SERVE_TIMEOUT_S,
     scaledown_window=300,
-    max_containers=1,
+    max_containers=SERVE_REPLICAS,
 )
 @modal.concurrent(max_inputs=64)
 @modal.web_server(8000, startup_timeout=1200)
@@ -99,5 +104,6 @@ def serve() -> None:
             "/opt/gpt_oss_reasoning_parser.py",
             "--reasoning-parser",
             "openai_gptoss",
-        ]
+        ],
+        env={**os.environ, "PYTHONPATH": VLLM_PYTHONPATH},
     )

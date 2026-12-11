@@ -50,11 +50,14 @@ LARGE_SPEEDUP = 2.0  # speedup over the baseline kernel at which a submission is
 # than DMA_TRANSPOSE_AUDIT of its time.
 THROTTLE_EDGE = (0.45, 0.60)
 EDGE_WIN = 0.10  # the edge flag needs a win to audit: a record, or more than this fraction faster than the template
-# A correct kernel above this fraction of the physical limit is held out (unscored) and queued for audit: the AWS NKI Library
-# kernels reach at most ~0.7, gpt-oss is a documented NKI checker exploiter (AccelOpt), and the chip's least certain
-# mechanisms (throttle edge, DMA transposes) can make a kernel look faster than silicon. An audited kernel moves the
-# task's verified record; the quarantine never zeroes it.
+# A correct kernel above this fraction of the physical limit is held out (unscored) and queued for audit: gpt-oss is a
+# documented NKI checker exploiter (AccelOpt), and the chip's least certain mechanisms (throttle edge, DMA transposes) can
+# make a kernel look faster than silicon. Where AWS's own kernel already comes near it (up to 0.88 of the limit), the line
+# sits QUARANTINE_EXPERT_MARGIN above AWS's fraction, at most QUARANTINE_CAP, so beating AWS is rewarded, not held out.
+# An audited kernel moves the task's verified record; the quarantine never zeroes it.
 QUARANTINE_FRACTION = 0.9
+QUARANTINE_EXPERT_MARGIN = 1.1
+QUARANTINE_CAP = 0.98
 DMA_TRANSPOSE_AUDIT = 0.2
 UNDEFINED_KEYS = ("race", "uninitialized_read", "out_of_bounds", "nondeterministic_output")
 # GpSimd compute is priced by brackets transferred from NeuronCore-v2 (no trn2 source states its rate): a kernel that puts more
@@ -148,9 +151,10 @@ def score_v2(task: dict, result: dict, record_ns: float | None = None) -> dict:
     digital chip's gap, never the kernel's: ``unscored``, held out of the update with no gradient either way, logged
     to be investigated. ``record_ns`` is the task's verified record; none yet means the baseline is the record."""
     out = {"correct": False, "objective": R_FAIL, "pct_physical_limit": 0.0, "audit": []}
-    if result.get("stage") == "timeout":
-        # the grader's wall clock, not the kernel's verdict (a hang is caught by the chip as undefined behaviour): held out
-        out["unscored"] = f"grader timeout: {result.get('error', '')}"[:300]
+    if result.get("stage") in ("timeout", "harness", "crash"):
+        # the grader's wall clock or its own failure (an exception outside any case's judging, a sandbox that died before
+        # reporting), not the kernel's verdict: held out. A kernel's own errors are caught per case and score R_FAIL.
+        out["unscored"] = f"grader {result['stage']}: {result.get('error', '')}"[-300:]
         return out
     undefined = {k: result[k] for k in UNDEFINED_KEYS if result.get(k)}
     if undefined:
@@ -219,7 +223,11 @@ def score_v2(task: dict, result: dict, record_ns: float | None = None) -> dict:
                             "transpose_1024 is the chip's largest replay miss): audit this win")
     out.update(correct=True, objective=r, pct_physical_limit=100.0 * r, limit_ns=limit, speedup=base / t, pred_ns=t,
                baseline_ns=base, record_ns=rec, roofline_ns=task.get("roofline_ns"), physical_floor_ns=P)
-    if r > QUARANTINE_FRACTION:
+    ex = task.get("expert_ns")
+    q = QUARANTINE_FRACTION
+    if ex and not task.get("expert_alarm"):
+        q = max(q, min(QUARANTINE_CAP, QUARANTINE_EXPERT_MARGIN * limit / float(ex)))
+    if r > q:
         out.update(quarantine=True, objective=R_FAIL,
                    unscored=f"quarantine: {100 * r:.1f}% of the physical limit, held out until audited")
     return out

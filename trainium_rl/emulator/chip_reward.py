@@ -260,9 +260,51 @@ def chip_time(art_dir: str, fn, args, check=None, raw=False) -> dict:
     return {"ns": float(res["total_ns"]), "chip": info}
 
 
-def chip_outputs(art_dir: str, fn, args, check, raw=False) -> dict:
+def _inplace_vars(n, fn, inplace) -> list[tuple[str, str, dict]]:
+    """(kernel parameter name, program HBM variable, tensor_map entry) of each input at positions ``inplace``, matched
+    through the compiled function's own signature."""
+    names = list(inspect.signature(fn).parameters)
+    tm = {}
+    for k, v in n.members.items():
+        if k.endswith("tensor_map.json"):
+            tm.update(json.loads(v))
+    by_param = {(meta.get("kernel_param_name") or var).replace(".must_alias_input", ""): var
+                for var, meta in tm.items() if meta.get("kind") == "input"}
+    return [(names[i], by_param[names[i]], tm[by_param[names[i]]]) for i in inplace]
+
+
+def _inplace_finals(m, vars_) -> tuple[list, dict]:
+    """(final contents of the in-place inputs ``vars_`` (_inplace_vars), {name: race words}) after the run: the bytes the
+    program left in those input tensors, read as the host would at kernel end, and how many of them were last written
+    with no happens-before edge to the end of every engine (the race rule chip.func Machine.outputs applies to outputs)."""
+    tmap_dt = importlib.import_module("chip.func").TMAP_DT
+    if m.hb.end is None:
+        m.hb.analyze()
+    finals, races = [], {}
+    for name, var, meta in vars_:
+        v = m.hbm[var]
+        a = v.b.copy().view(tmap_dt.get(meta.get("dtype"), np.uint8))
+        shape = meta.get("tf_shape") or v.meta.get("shape")
+        finals.append(a.reshape(shape) if shape and int(np.prod(shape)) == a.size else a)
+        sh = m.hb.sh.get(id(v))
+        if sh is None:
+            continue                                   # never written: nothing to race
+        wa = sh["wa"]
+        hit = wa >= 0
+        bad = hit.copy()
+        bad[hit] = m.hb.end[wa[hit]] < sh["wc"][hit]
+        for wd, rec in sh["split"].items():
+            bad[wd] = any(int(rec[b, 0]) >= 0 and m.hb.end[int(rec[b, 0])] < rec[b, 1] for b in range(4))
+        if bad.any():
+            races[name] = int(bad.sum())
+    return finals, races
+
+
+def chip_outputs(art_dir: str, fn, args, check, raw=False, inplace=()) -> dict:
     """The compiled program's results on one input, functional engine only (no timing): {"ok": verdict} when ``check``
-    passes, else {"mismatch": verdict} / {"undefined": ...} / {"alarm": reason}, as chip_time."""
+    passes, else {"mismatch": verdict} / {"undefined": ...} / {"alarm": reason}, as chip_time. ``inplace``: positions
+    of inputs the kernel updates in place; their final contents follow the kernel's outputs into ``check``, and a write
+    to them with no happens-before edge to kernel end is a race."""
     info = {"bundle": bundle_chip_hash()}
     neffs = sorted(glob.glob(os.path.join(art_dir, "**", "*.neff"), recursive=True))
     if not neffs:
@@ -274,7 +316,8 @@ def chip_outputs(art_dir: str, fn, args, check, raw=False) -> dict:
         held = _held_out(F, n) if raw else None
         if held:
             return {"held_out": held, "chip": info}
-        m = TB.executed(n, _inputs(n, fn, args), False)
+        m = TB.executed(n, _inputs(n, fn, [np.array(a, copy=True) for a in args]), False)  # never the caller's buffers
+        vars_ = _inplace_vars(n, fn, inplace) if inplace else []
     except Exception as e:  # noqa: BLE001 - a refusal or chip defect: the same classes as chip_time's
         reason = f"{type(e).__name__}: {str(e)[:200]}"
         if any(k in reason for k in ("HANG", "hang", "STEP_LIMIT")):
@@ -289,14 +332,25 @@ def chip_outputs(art_dir: str, fn, args, check, raw=False) -> dict:
             ub[key] = f"{e.kind}: {getattr(e, 'reason', '')}"[:200]
     if ub:
         return {"undefined": ub, "chip": info}
-    unknown = sorted(n for n, v in m.hbm.items() if v.type == "output" and v.u.any())
+    judged = {var for _, var, _ in vars_}  # outputs and the inputs updated in place
+    unknown = sorted(k for k, v in m.hbm.items() if (v.type == "output" or k in judged) and v.u.any())
     kinds = sorted({u.get("kind", "unsourced") for u in getattr(m, "unknowns", [])})
     if unknown and kinds == ["rng"]:
         return {"undefined": {"nondeterministic_output": f"PRNG values reach outputs {unknown}"}, "chip": info}
     if unknown:
         return {"alarm": f"unsourced numerics reach outputs {unknown}: {list(getattr(m, 'unknowns', []))[:3]}"[:300], "chip": info}
+    finals = []
+    if inplace:
+        try:
+            finals, races = _inplace_finals(m, vars_)
+        except Exception as e:  # noqa: BLE001 - the readback is the grader's: its failure is unscored, never the kernel's
+            return {"alarm": f"in-place readback: {type(e).__name__}: {str(e)[:200]}", "chip": info}
+        if races:
+            return {"undefined": {"race": f"in-place input words last written with no happens-before edge to kernel end: "
+                                          f"{races}"[:200]}, "chip": info}
     try:
-        verdict = check(_kernel_outputs(m.outputs(check=False)))
+        outs = _kernel_outputs(m.outputs(check=False))
+        verdict = check((*(outs if isinstance(outs, tuple) else (outs,)), *finals) if inplace else outs)
     except Exception as e:  # noqa: BLE001
         verdict = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
     return {"ok": verdict, "chip": info} if verdict.get("ok") else {"mismatch": verdict, "chip": info}

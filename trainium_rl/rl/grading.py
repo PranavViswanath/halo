@@ -5,6 +5,7 @@ host kept for grading alone. Inside the Halo image use grader.grade.grade, which
 
 import json
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,9 @@ def _tree_rss(p: psutil.Process) -> int:
 def execute_local(kernel_src: str, task: dict, cases: list[dict], compile_: bool = True, timeout: int = 900) -> dict:
     """One run_kernel request in a child process: its result, or a timeout / crash / memory-cap result (the kernel's
     failure, scored R_FAIL, as the sandbox's are)."""
-    req = json.dumps({"kernel_src": kernel_src, "task": task, "cases": cases, "compile": compile_, "stop_on_fail": True})
+    nonce = secrets.token_hex(16)  # the result line's tag, unreadable by the kernel (grader.grade.execute)
+    req = json.dumps({"kernel_src": kernel_src, "task": task, "cases": cases, "compile": compile_, "stop_on_fail": True,
+                      "nonce": nonce})
     env = {**os.environ, "NEURON_LOGICAL_NC_CONFIG": "2", "NEURON_PLATFORM_TARGET_OVERRIDE": "trn2",
            "PYTHONPATH": str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")}
     with tempfile.TemporaryFile("w+") as fin, tempfile.TemporaryFile("w+") as fout, tempfile.TemporaryFile("w+") as ferr:
@@ -63,10 +66,11 @@ def execute_local(kernel_src: str, task: dict, cases: list[dict], compile_: bool
         out, err = fout.read(), ferr.read()
     if killed:
         return {"stage": "timeout", "error": killed, "peak_gb": round(peak / 2**30, 2)}
-    marker = out.rfind("@@RESULT@@")
+    tag = f"@@RESULT@@{nonce}"
+    marker = out.rfind(tag)
     if marker < 0:
         return {"stage": "crash", "error": (err or out)[-1500:]}
-    res = json.loads(out[marker + len("@@RESULT@@"):])
+    res = json.loads(out[marker + len(tag):].split("\n", 1)[0])
     res["peak_gb"] = round(peak / 2**30, 2)
     return res
 

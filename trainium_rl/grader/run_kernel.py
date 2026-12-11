@@ -57,6 +57,13 @@ def _raw(src) -> bool:
     return bool(src) and "inline_asm" in src
 
 
+def with_inplace(out, run_args, inplace):
+    """the kernel's outputs followed by the final contents of the inputs it updates in place (task["inplace"])"""
+    if not inplace:
+        return out
+    return (*(out if isinstance(out, tuple) else (out,)), *(run_args[i] for i in inplace))
+
+
 def _load_kernel(src: str):
     ns: dict = {}
     exec(compile(HEADER + src, "<kernel>", "exec"), ns)
@@ -103,11 +110,13 @@ def _compile_into(fn, args):
     return go
 
 
-def compile_and_emulate(fn, args: list, production=None, check=None, src=None, regimes=()) -> dict:
+def compile_and_emulate(fn, args: list, production=None, check=None, src=None, regimes=(), inplace=()) -> dict:
     """v2 speed: compile at the production shape (LNC=2) and time both physical cores on the digital Trainium2 (the bundle).
     production: (kernel, args) whose inputs the chip executes, so a data-dependent path follows the input itself.
     regimes: [(case, args, check)] run on the same compiled program by the chip's functional engine (no compile, no
-    timing): the compiled program judged at the production shape under every input regime."""
+    timing): the compiled program judged at the production shape under every input regime.
+    inplace: indices of inputs the kernel updates in place. The timed run then gives the time only; the production
+    inputs are judged, with those inputs' final contents, on the functional engine (chip_outputs), as the regimes are."""
     out: dict = {}
     art, hit, out["compile_sec"] = compile_cache.compiled(src, args, LNC, " ".join(PROGRAM_OPTS), _compile_into(fn, args))
     out["compile_cache_hit"] = hit
@@ -137,7 +146,12 @@ def compile_and_emulate(fn, args: list, production=None, check=None, src=None, r
     t0 = time.time()
     # the digital Trainium2 executes the NEFF on the production inputs, times it, and reports undefined behaviour the
     # simulator does not see
-    r = chip_time(art, fn, production[1] if production is not None else args, check=check, raw=_raw(src))
+    prod_args = production[1] if production is not None else args
+    r = chip_time(art, fn, prod_args, check=None if inplace else check, raw=_raw(src))
+    if inplace and check is not None and "ns" in r:
+        judged = chip_outputs(art, fn, prod_args, check, raw=_raw(src), inplace=inplace)
+        if "ok" not in judged:
+            r = judged
     out["chip"] = r.get("chip")
     out["emulate_sec"] = round(time.time() - t0, 3)
     if "ns" in r:
@@ -152,16 +166,16 @@ def compile_and_emulate(fn, args: list, production=None, check=None, src=None, r
         out["alarm"] = r["alarm"]
     if "pred_ns" in out and regimes:
         t0 = time.time()
-        out.update(_check_regimes(art, fn, regimes, src))
+        out.update(_check_regimes(art, fn, regimes, src, inplace))
         out["compiled_regimes_sec"] = round(time.time() - t0, 3)
     shutil.rmtree(art, ignore_errors=True)
     return out
 
 
-def _check_regimes(art: str, fn, regimes, src) -> dict:
+def _check_regimes(art: str, fn, regimes, src, inplace=()) -> dict:
     """{} when the compiled program passes every regime, else the first failure as result keys."""
     for case, args, check in regimes:
-        r = chip_outputs(art, fn, args, check, raw=_raw(src))
+        r = chip_outputs(art, fn, args, check, raw=_raw(src), inplace=inplace)
         if "mismatch" in r:
             return {"chip_mismatch": {**r["mismatch"], "case": case["name"]}}
         if "undefined" in r:
@@ -173,39 +187,16 @@ def _check_regimes(art: str, fn, regimes, src) -> dict:
     return {}
 
 
-def production_regime_cases(task: dict, cases: list[dict]) -> list[dict]:
-    """The production shape under every input regime the hidden cases use besides the production case's own, each with
-    its own seed: the compiled program's correctness checks, one compile in all."""
-    prod = task["production"]
-    regimes = sorted({c["regime"] for c in cases if c["name"] != "production"} - {prod["regime"]})
-    return [{**prod, "name": f"production_{rg}", "regime": rg, "seed": (prod["seed"] + 1 + i) % 2**32}
-            for i, rg in enumerate(regimes)]
-
-
-def check_compiled_cases(fn, task: dict, cases: list[dict], src=None) -> dict:
-    """Every hidden case judged on its own compiled program: one compile per distinct shape, each case's inputs run on the
-    chip's functional engine (the baseline precompute's check; a grade compiles once, at the production shape). Returns {} when all pass, else the first failure as result keys (chip_mismatch with the
-    case name, an undefined-behaviour key, or alarm)."""
-    groups: dict[str, list[dict]] = {}
-    for c in cases:
-        groups.setdefault(json.dumps(c["dims"], sort_keys=True), []).append(c)
-    for group in groups.values():
-        built = [v2.build_case(task, c) for c in group]
-        art, _, _ = compile_cache.compiled(src, built[0][0], LNC, " ".join(PROGRAM_OPTS), _compile_into(fn, built[0][0]))
-        try:
-            for c, (args, ref) in zip(group, built, strict=True):
-                r = chip_outputs(art, fn, args, lambda o, c=c, args=args, ref=ref: judge(task, c, o, ref, args), raw=_raw(src))
-                if "mismatch" in r:
-                    return {"chip_mismatch": {**r["mismatch"], "case": c["name"]}}
-                if "undefined" in r:
-                    return dict(r["undefined"])
-                if "held_out" in r:
-                    return {"held_out": f"case {c['name']}: {r['held_out']}"}
-                if "alarm" in r:
-                    return {"alarm": f"case {c['name']}: {r['alarm']}"}
-        finally:
-            shutil.rmtree(art, ignore_errors=True)
-    return {}
+def production_regime_checks(task: dict, judge_fn=None, extra=None) -> list[tuple]:
+    """(case, inputs, check) for the production shape under every other input regime (task["production_regimes"], each
+    case with its own tolerance): the compiled program's correctness checks, one compile in all. ``extra(inputs)`` gives
+    inputs appended after the task's (an expert's host-prepared metadata, derived from that regime's own inputs)."""
+    judge_fn = judge_fn or judge
+    out = []
+    for c in task["production_regimes"]:
+        rargs, rref = v2.build_case(task, c)
+        out.append((c, rargs + (extra(rargs) if extra else []), lambda o, c=c, a=rargs, r=rref: judge_fn(task, c, o, r, a)))
+    return out
 
 
 def run(req: dict) -> dict:
@@ -224,7 +215,8 @@ def run(req: dict) -> dict:
         t0 = time.time()
         entry = {"name": case["name"], "shape": case["dims"]}
         try:
-            out = simulate(kernel)[LNC](*[a.copy() for a in args])
+            run_args = [a.copy() for a in args]
+            out = with_inplace(simulate(kernel)[LNC](*run_args), run_args, task.get("inplace"))
             entry.update(judge(task, case, out, ref, args))
         except BaseException as e:  # noqa: BLE001
             entry["ok"] = False
@@ -245,14 +237,12 @@ def run(req: dict) -> dict:
         pargs, pref = v2.build_case(task, prod) if prod else (None, None)
         # one compile per grade: the production program is timed and judged under every input regime; the reduced shapes
         # were judged by nki.simulate above (a lowering difference at a shape that is never timed cannot move the reward)
-        regimes = []
-        if prod and req.get("compiled_regimes", True):
-            for c in production_regime_cases(task, req["cases"]):
-                rargs, rref = v2.build_case(task, c)
-                regimes.append((c, rargs, lambda o, c=c, a=rargs, r=rref: judge(task, c, o, r, a)))
+        # the submit's checks (its request holds every hidden case); the run tool's request holds the visible case only
+        submit = len(req["cases"]) > 1
+        regimes = production_regime_checks(task) if prod and req.get("compiled_regimes", submit) else []
         res.update(compile_and_emulate(getattr(kernel, "func", kernel), args, (kernel, pargs) if prod else None,
                                        (lambda o: judge(task, prod, o, pref, pargs)) if prod else None,
-                                       src=req["kernel_src"], regimes=regimes))
+                                       src=req["kernel_src"], regimes=regimes, inplace=tuple(task.get("inplace") or ())))
     res["stage"] = "done"
     return res
 
@@ -263,7 +253,7 @@ def main() -> None:
         result = run(request)
     except BaseException:  # noqa: BLE001 - the harness itself failed: report, never hang
         result = {"stage": "harness", "error": traceback.format_exc()[-MAX_MSG:]}
-    sys.stdout.write("\n@@RESULT@@" + json.dumps(result) + "\n")
+    sys.stdout.write(f"\n@@RESULT@@{request.get('nonce', '')}" + json.dumps(result) + "\n")
 
 
 if __name__ == "__main__":

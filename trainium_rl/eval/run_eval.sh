@@ -13,7 +13,8 @@ pip install --quiet --root-user-action=ignore --extra-index-url https://pip.repo
 chmod +x trainium_rl/emulator/chipbundle/tests/diff/pwp/bin/pwp_server  # a checkout can drop the bit
 # model code runs jailed (bubblewrap, no network) where the container allows namespaces, else in a local subprocess
 if [ -z "${HALO_SANDBOX_BACKEND:-}" ]; then
-  if bwrap --unshare-all --ro-bind / / true 2>/dev/null; then export HALO_SANDBOX_BACKEND=bubblewrap; else export HALO_SANDBOX_BACKEND=local; fi
+  # Halo's own bubblewrap sandbox built as the probe: its construction checks every namespace the jail uses
+  if python -c "from halo.environments.sandbox.factory import build_sandbox; build_sandbox('bubblewrap')" 2>/dev/null; then export HALO_SANDBOX_BACKEND=bubblewrap; else export HALO_SANDBOX_BACKEND=local; fi
 fi
 echo "sandbox: $HALO_SANDBOX_BACKEND"
 python -m trainium_rl.eval.selftest

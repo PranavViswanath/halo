@@ -79,6 +79,18 @@ def test_text_turn_does_not_end_the_episode(env_and_row):
     assert "Only a kernel sent with" in step.trajectory.messages[-1].content
 
 
+def test_every_tool_result_counts_down_the_turns_and_the_last_one_says_submit(env_and_row):
+    """a model never told its budget spends the turns and is scored 0 with a correct kernel in hand"""
+    _, row = env_and_row
+    env = build_environment("nki_kernel", EnvironmentConfig(environment_type="nki_kernel", max_turns=3).to_env_config())
+    doc = {"id": "d0", "type": "function", "function": {"name": NK.DOCS_TOOL, "arguments": json.dumps({"topic": "dma_copy"})}}
+    ids, _ = env.reset([row["prompt"]], [{"answer": row["answer"]}])
+    first = env.step(ids, [""], [{"tool_calls": [doc]}])[0]
+    assert not first.done and "[2 turns left, 12 run_kernel calls left" in first.trajectory.messages[-1].content
+    second = env.step(ids, [""], [{"tool_calls": [{**doc, "id": "d1"}]}])[0]
+    assert not second.done and "LAST TURN NEXT: call submit_kernel" in second.trajectory.messages[-1].content
+
+
 def test_async_path_ends_on_submission(env_and_row):
     env, row = env_and_row
     template = json.loads(row["answer"])["template"]
