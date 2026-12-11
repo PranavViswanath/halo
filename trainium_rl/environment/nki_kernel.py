@@ -52,7 +52,7 @@ alarm_counts: dict[str, int] = {}   # alarm class -> count in this process (belo
 def alarm_class(reason: str) -> str:
     """'emulator alarm: below_physical_floor (...)' -> 'below_physical_floor'; other alarms -> their first word."""
     r = reason.split("emulator alarm:", 1)[-1].strip()
-    return r.split(" ", 1)[0].split("(", 1)[0] or "alarm"
+    return r.split(" ", 1)[0].split("(", 1)[0].rstrip(":") or "alarm"
 
 
 def _log_alarm(task: dict, kernel: str, reason: str) -> None:

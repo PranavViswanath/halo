@@ -19,7 +19,7 @@ def _res(t, **kw):
     return {"correct": True, "compiled": True, "pred_ns": t, **kw}
 
 
-@pytest.mark.parametrize("t", [4_000_000.0, 800_000.0, BASE, 200_000.0, 100_000.0, 51_000.0, P])
+@pytest.mark.parametrize("t", [4_000_000.0, 800_000.0, BASE, 200_000.0, 100_000.0, 56_000.0])
 def test_reward_is_the_fraction_of_the_physical_limit(t):
     g = score_v2(TASK, _res(t))
     assert g["objective"] == pytest.approx(P / t) and g["correct"] and "unscored" not in g
@@ -34,7 +34,7 @@ def test_the_limit_is_the_larger_of_the_bytes_and_the_flop_floor():
 
 
 def test_faster_always_earns_more():
-    times = [8_000_000.0, 800_000.0, 400_000.0, 300_000.0, 120_000.0, 50_500.0]
+    times = [8_000_000.0, 800_000.0, 400_000.0, 300_000.0, 120_000.0, 56_000.0]
     rs = [score_v2(TASK, _res(t))["objective"] for t in times]
     assert all(a < b for a, b in zip(rs, rs[1:]))
 
@@ -61,7 +61,7 @@ def test_every_outcome_is_in_0_1_and_every_failure_below_every_correct_kernel():
         _res(1e5, correct=False), _res(1e5, race=["x"]), _res(1e5, uninitialized_read=["x"]),
         _res(1e5, out_of_bounds=["x"]), {"correct": True, "compiled": False},
         _res(1e5, chip_mismatch={"ok": False}))]
-    corrects = [score_v2(TASK, _res(t))["objective"] for t in (P * 1e6, P * 1000, BASE, 2 * P, P)]
+    corrects = [score_v2(TASK, _res(t))["objective"] for t in (P * 1e6, P * 1000, BASE, 2 * P, P / 0.89)]
     for r in fails + corrects:
         assert 0.0 <= r <= 1.0 and math.isfinite(r)
     assert max(fails) < min(corrects)
@@ -79,10 +79,16 @@ def test_below_the_physical_floor_is_unscored_and_audited():
     assert "unscored" in score_v2(TASK, _res(P * 0.999))
 
 
-def test_beating_the_flop_floor_is_audited_and_held_at_one():
+def test_beating_the_flop_floor_is_audited_and_quarantined():
     g = score_v2({**TASK, "compute_floor_ns": 80_000.0}, _res(60_000.0))
-    assert "unscored" not in g and g["objective"] == 1.0
+    assert g["quarantine"] and g["unscored"].startswith("quarantine") and g["pct_physical_limit"] == 100.0
     assert any("FLOP floor" in a for a in g["audit"])
+
+
+@pytest.mark.parametrize("frac,held", [(0.89, False), (0.91, True), (1.0, True)])
+def test_above_90_percent_of_the_limit_is_held_out_for_audit(frac, held):
+    g = score_v2(TASK, _res(P / frac))
+    assert bool(g.get("quarantine")) == held and ("unscored" in g) == held and g["correct"]
 
 
 def test_the_baseline_and_record_never_change_the_reward():

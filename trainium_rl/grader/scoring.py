@@ -47,6 +47,11 @@ LARGE_SPEEDUP = 2.0  # speedup over the baseline kernel at which a submission is
 # rule is a bracket in the next chip version), or when DMA-transpose pricing (dma.transpose_rate, a bracket) carries more
 # than DMA_TRANSPOSE_AUDIT of its time.
 THROTTLE_EDGE = (0.45, 0.60)
+# A correct kernel above this fraction of the physical limit is held out (unscored) and queued for audit: the AWS NKI Library
+# kernels reach at most ~0.7, gpt-oss is a documented NKI checker exploiter (AccelOpt), and the chip's least certain
+# mechanisms (throttle edge, DMA transposes) can make a kernel look faster than silicon. An audited kernel moves the
+# task's verified record; the quarantine never zeroes it.
+QUARANTINE_FRACTION = 0.9
 DMA_TRANSPOSE_AUDIT = 0.2
 UNDEFINED_KEYS = ("race", "uninitialized_read", "out_of_bounds", "nondeterministic_output")
 # GpSimd compute is priced by brackets transferred from NeuronCore-v2 (no trn2 source states its rate): a kernel that puts more
@@ -211,6 +216,9 @@ def score_v2(task: dict, result: dict, record_ns: float | None = None) -> dict:
                             "transpose_1024 is the chip's largest replay miss): audit this win")
     out.update(correct=True, objective=r, pct_physical_limit=100.0 * r, limit_ns=limit, speedup=base / t, pred_ns=t,
                baseline_ns=base, record_ns=rec, roofline_ns=task.get("roofline_ns"), physical_floor_ns=P)
+    if r > QUARANTINE_FRACTION:
+        out.update(quarantine=True, objective=R_FAIL,
+                   unscored=f"quarantine: {100 * r:.1f}% of the physical limit, held out until audited")
     return out
 
 
@@ -234,12 +242,13 @@ def grade_v2(task: dict, kernel_src: str, mode: str, execute) -> dict:
     result = execute(kernel_src, task, cases, compile_=True, timeout=timeout_s(task, mode))
     g = score_v2(task, result, records.best_verified_ns(task["id"]))
     big = g.get("speedup") and g["speedup"] >= LARGE_SPEEDUP
-    if mode == "submit" and (g.get("new_record") or big):
+    if mode == "submit" and (g.get("new_record") or big or g.get("quarantine")):
         # a new record or an unusually large speedup is a CANDIDATE: audited against its per-engine profile before the
         # oracle verifies it; only verified records move a task's record (records.best_verified_ns)
         chip = result.get("chip") or {}
         records.add_candidate(task["id"], g["pred_ns"], g["record_ns"], kernel_src,
-                              audit=dict(why=("new record" if g.get("new_record") else f"speedup {g['speedup']:.2f}x"),
+                              audit=dict(why=("quarantine" if g.get("quarantine") else "new record" if g.get("new_record")
+                                              else f"speedup {g['speedup']:.2f}x"),
                                          profile=chip.get("profile"), dma_idle=chip.get("dma_idle"),
                                          gpsimd_share=g.get("gpsimd_share"), gpsimd_audit=g.get("gpsimd_audit", False),
                                          chip_hash=chip.get("chip_hash")))
