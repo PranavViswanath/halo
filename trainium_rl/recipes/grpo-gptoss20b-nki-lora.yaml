@@ -40,11 +40,11 @@ merge_expert_lora_on_save: true    # fold both halves into each save -> servable
                                    # gathered full copy beside its resume adapters
 
 # --- Environment ---
-# --- Environment: up to 2 graded drafts (run_kernel) + 1 submission, docs lookups free ---
+# --- Environment: 1 graded draft (run_kernel) + 1 submission, docs lookups free (the census decides whether a 2nd pays) ---
 environment_type: nki_kernel
-max_turns: 10
+max_turns: 8
 environment_kwargs:
-  max_runs: 2
+  max_runs: 1
   submission_reward: 0.0
 rollout_actor_budget: 128
 max_concurrent_rollouts: 64

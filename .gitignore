@@ -114,3 +114,7 @@ keys/
 
 # Halo Competition: raw agent sessions stay out of git; the manifest says where the redacted archive goes
 /trajectories/
+
+# per-host compiled chip engine (trainium_rl/grader/grade.py warm_numba_cache)
+trainium_rl/emulator/numba_cache/
+trainium_rl/emulator/numba_cache.building/

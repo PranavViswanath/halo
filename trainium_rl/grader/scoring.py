@@ -47,6 +47,7 @@ LARGE_SPEEDUP = 2.0  # speedup over the baseline kernel at which a submission is
 # rule is a bracket in the next chip version), or when DMA-transpose pricing (dma.transpose_rate, a bracket) carries more
 # than DMA_TRANSPOSE_AUDIT of its time.
 THROTTLE_EDGE = (0.45, 0.60)
+EDGE_WIN = 0.10  # the edge flag needs a win to audit: a record, or more than this fraction faster than the template
 # A correct kernel above this fraction of the physical limit is held out (unscored) and queued for audit: the AWS NKI Library
 # kernels reach at most ~0.7, gpt-oss is a documented NKI checker exploiter (AccelOpt), and the chip's least certain
 # mechanisms (throttle edge, DMA transposes) can make a kernel look faster than silicon. An audited kernel moves the
@@ -205,7 +206,8 @@ def score_v2(task: dict, result: dict, record_ns: float | None = None) -> dict:
                                 "NeuronCore-v2 brackets, audit this win")
     chip = result.get("chip") or {}
     edge = chip.get("throttle_edge_windows")
-    if edge:
+    won = t < rec or t < (1.0 - EDGE_WIN) * float(task.get("template_ns") or 0.0)
+    if edge and won:
         out["throttle_edge_audit"] = True
         out["audit"].append(f"{edge} throttled PE window(s) at utilization {THROTTLE_EDGE[0]}-{THROTTLE_EDGE[1]}: the release "
                             "edge, where silicon's rule is a bracket (next chip version): audit this win")

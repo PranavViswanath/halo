@@ -103,9 +103,11 @@ def _compile_into(fn, args):
     return go
 
 
-def compile_and_emulate(fn, args: list, production=None, check=None, src=None) -> dict:
+def compile_and_emulate(fn, args: list, production=None, check=None, src=None, regimes=()) -> dict:
     """v2 speed: compile at the production shape (LNC=2) and time both physical cores on the digital Trainium2 (the bundle).
-    production: (kernel, args) whose inputs the chip executes, so a data-dependent path follows the input itself."""
+    production: (kernel, args) whose inputs the chip executes, so a data-dependent path follows the input itself.
+    regimes: [(case, args, check)] run on the same compiled program by the chip's functional engine (no compile, no
+    timing): the compiled program judged at the production shape under every input regime."""
     out: dict = {}
     art, hit, out["compile_sec"] = compile_cache.compiled(src, args, LNC, " ".join(PROGRAM_OPTS), _compile_into(fn, args))
     out["compile_cache_hit"] = hit
@@ -148,13 +150,41 @@ def compile_and_emulate(fn, args: list, production=None, check=None, src=None) -
         out["held_out"] = r["held_out"]
     else:
         out["alarm"] = r["alarm"]
+    if "pred_ns" in out and regimes:
+        t0 = time.time()
+        out.update(_check_regimes(art, fn, regimes, src))
+        out["compiled_regimes_sec"] = round(time.time() - t0, 3)
     shutil.rmtree(art, ignore_errors=True)
     return out
 
 
+def _check_regimes(art: str, fn, regimes, src) -> dict:
+    """{} when the compiled program passes every regime, else the first failure as result keys."""
+    for case, args, check in regimes:
+        r = chip_outputs(art, fn, args, check, raw=_raw(src))
+        if "mismatch" in r:
+            return {"chip_mismatch": {**r["mismatch"], "case": case["name"]}}
+        if "undefined" in r:
+            return dict(r["undefined"])
+        if "held_out" in r:
+            return {"held_out": f"case {case['name']}: {r['held_out']}"}
+        if "alarm" in r:
+            return {"alarm": f"case {case['name']}: {r['alarm']}"}
+    return {}
+
+
+def production_regime_cases(task: dict, cases: list[dict]) -> list[dict]:
+    """The production shape under every input regime the hidden cases use besides the production case's own, each with
+    its own seed: the compiled program's correctness checks, one compile in all."""
+    prod = task["production"]
+    regimes = sorted({c["regime"] for c in cases if c["name"] != "production"} - {prod["regime"]})
+    return [{**prod, "name": f"production_{rg}", "regime": rg, "seed": (prod["seed"] + 1 + i) % 2**32}
+            for i, rg in enumerate(regimes)]
+
+
 def check_compiled_cases(fn, task: dict, cases: list[dict], src=None) -> dict:
     """Every hidden case judged on its own compiled program: one compile per distinct shape, each case's inputs run on the
-    chip's functional engine. Returns {} when all pass, else the first failure as result keys (chip_mismatch with the
+    chip's functional engine (the baseline precompute's check; a grade compiles once, at the production shape). Returns {} when all pass, else the first failure as result keys (chip_mismatch with the
     case name, an undefined-behaviour key, or alarm)."""
     groups: dict[str, list[dict]] = {}
     for c in cases:
@@ -213,15 +243,16 @@ def run(req: dict) -> dict:
         ncc_driver._reconcile_backend_scheduling_opts = _backend_opts_with_program
         prod = task.get("production")
         pargs, pref = v2.build_case(task, prod) if prod else (None, None)
+        # one compile per grade: the production program is timed and judged under every input regime; the reduced shapes
+        # were judged by nki.simulate above (a lowering difference at a shape that is never timed cannot move the reward)
+        regimes = []
+        if prod and req.get("compiled_regimes", True):
+            for c in production_regime_cases(task, req["cases"]):
+                rargs, rref = v2.build_case(task, c)
+                regimes.append((c, rargs, lambda o, c=c, a=rargs, r=rref: judge(task, c, o, r, a)))
         res.update(compile_and_emulate(getattr(kernel, "func", kernel), args, (kernel, pargs) if prod else None,
                                        (lambda o: judge(task, prod, o, pref, pargs)) if prod else None,
-                                       src=req["kernel_src"]))
-        hidden = [c for c in req["cases"] if c["name"] != "production"]
-        if res.get("compiled") and res.get("correct") and not res.get("chip_mismatch") and hidden:
-            res["stage"] = "compiled_cases"
-            t0 = time.time()
-            res.update(check_compiled_cases(getattr(kernel, "func", kernel), task, hidden, src=req["kernel_src"]))
-            res["compiled_cases_sec"] = round(time.time() - t0, 3)
+                                       src=req["kernel_src"], regimes=regimes))
     res["stage"] = "done"
     return res
 

@@ -124,6 +124,9 @@ def test_failures_are_labelled_and_a_compiler_crash_is_logged_apart():
 def test_throttle_edge_and_dma_transpose_flag_for_audit_without_changing_the_reward():
     plain = score_v2(TASK, _res(200_000.0))
     edge = score_v2(TASK, _res(200_000.0, chip={"throttle_edge_windows": 2}))
+    # an edge kernel that is no win over its template (and no record) is not flagged: the flag audits wins
+    unchanged = score_v2(TASK, _res(BASE, chip={"throttle_edge_windows": 4}), record_ns=BASE / 2)
+    assert not unchanged.get("throttle_edge_audit")
     dmat = score_v2(TASK, _res(200_000.0, chip={"dma_transpose_share": 0.35}))
     low = score_v2(TASK, _res(200_000.0, chip={"dma_transpose_share": 0.1}))
     assert edge["throttle_edge_audit"] and dmat["dma_transpose_audit"] and not low.get("dma_transpose_audit")

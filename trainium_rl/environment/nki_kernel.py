@@ -26,11 +26,13 @@ from halo.environments.tools.accounting import MAGNITUDE_WHY
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolParameter
 from trainium_rl.emulator.chip_reward import verify_chip_runtime
 from trainium_rl.environment.api_card import CONTRACT, HARDWARE, docs, index
-from trainium_rl.grader.grade import R_FAIL, grade
+from trainium_rl.grader.grade import R_FAIL, grade, warm_numba_cache
+from trainium_rl.tasks.rows_v2 import PRECOMPUTE, load_tasks_v2
 
 logger = logging.getLogger(__name__)
 
 DOCS_TOOL, RUN_TOOL, SUBMIT_TOOL = "docs", "run_kernel", "submit_kernel"
+WARM_TASK = "f5-qwen3_30b_ep_T32"  # its starting kernel compiles the chip's fast engine into the per-host numba cache
 MAX_FEEDBACK_CHARS = 2000
 
 
@@ -175,6 +177,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
         require_int(type(self).__name__, ge=1, max_runs=max_runs)
         require_finite(type(self).__name__, ge=0, why=MAGNITUDE_WHY, submission_reward=submission_reward)
         verify_chip_runtime()
+        warm_numba_cache(load_tasks_v2("train", [str(PRECOMPUTE)], {WARM_TASK})[0])
         registry = NativeToolRegistry()
         registry.register(
             NativeTool(

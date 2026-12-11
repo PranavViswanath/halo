@@ -3,12 +3,21 @@ compiled program on the digital Trainium2 bundle, then scoring.score_v2."""
 
 import functools
 import json
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 from halo.env import env_str
 from halo.environments.sandbox.factory import build_sandbox, warn_if_unisolated
 from halo.environments.sandbox.results import SandboxInfraError
-from trainium_rl.grader.scoring import R_FAIL, grade_v2, lint, score_v2  # noqa: F401 - R_FAIL, score_v2: the environment's and tests' import path
+from trainium_rl.grader.scoring import (  # noqa: F401 - R_FAIL, score_v2: the environment's and tests' import path
+    R_FAIL,
+    grade_v2,
+    lint,
+    score_v2,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # The grader modules the sandboxed program imports, shipped into its working directory.
@@ -25,9 +34,16 @@ SANDBOX_SOURCES = (
 # the digital Trainium2 bundle (tools/bundle_chip.py in the emulator repo) is bound read-only into the jail at its own
 # path, never copied as text: it holds a binary (the pwp numerics server) and its MANIFEST hash must match what runs
 CHIP_BUNDLE = str(Path(__file__).resolve().parents[1] / "emulator" / "chipbundle")
+# the chip's fast engine compiled once per grading host (warm_numba_cache): each grade copies it into a writable temp dir
+# (numba refuses a read-only cache) before the chip loads, instead of re-JITting the engine (~100 s of every grade)
+NUMBA_SEED = str(Path(__file__).resolve().parents[1] / "emulator" / "numba_cache")
 LAUNCHER = (
-    "import os\nos.environ['NEURON_LOGICAL_NC_CONFIG'] = '2'\nos.environ['NEURON_PLATFORM_TARGET_OVERRIDE'] = 'trn2'\n"
+    "import os, shutil, tempfile\nos.environ['NEURON_LOGICAL_NC_CONFIG'] = '2'\nos.environ['NEURON_PLATFORM_TARGET_OVERRIDE'] = 'trn2'\n"
     f"os.environ['HALO_CHIP_BUNDLE'] = {CHIP_BUNDLE!r}\n"
+    f"if os.path.isdir({NUMBA_SEED!r}):\n"
+    "    d = os.path.join(tempfile.mkdtemp(prefix='nbc_'), 'c')\n"
+    f"    shutil.copytree({NUMBA_SEED!r}, d)\n"
+    "    os.environ['NUMBA_CACHE_DIR'] = d\n"
     "from trainium_rl.grader.run_kernel import main\nmain()\n"
 )
 
@@ -36,7 +52,8 @@ LAUNCHER = (
 def _sandbox(memory_limit_mb: int):
     """Backend from HALO_SANDBOX_BACKEND (bubblewrap without network for RL; local where namespaces are refused), with the
     task's per-process address-space limit (the chip's own need on the task, with headroom: rows_v2)."""
-    binds = {"extra_ro_binds": [CHIP_BUNDLE]} if (env_str("HALO_SANDBOX_BACKEND") or "local").lower() == "bubblewrap" else {}
+    ro = [CHIP_BUNDLE, NUMBA_SEED] if Path(NUMBA_SEED).is_dir() else [CHIP_BUNDLE]
+    binds = {"extra_ro_binds": ro} if (env_str("HALO_SANDBOX_BACKEND") or "local").lower() == "bubblewrap" else {}
     sandbox = build_sandbox(memory_limit_mb=memory_limit_mb, **binds)
     warn_if_unisolated(sandbox, "trainium_rl grader")
     return sandbox
@@ -61,6 +78,23 @@ def execute(kernel_src: str, task: dict, cases: list[dict], compile_: bool = Tru
     if marker < 0:
         return {"stage": "crash", "error": (r.error or r.agent_fault or r.stderr or r.stdout)[-1500:]}
     return json.loads(r.stdout[marker + len("@@RESULT@@") :])
+
+
+def warm_numba_cache(task: dict) -> None:
+    """Compile the chip's fast engine into NUMBA_SEED by grading the task's starting kernel once outside the jail, if no
+    seed exists yet (once per grading host: the cache is keyed to the bundle's sources, numba and the CPU)."""
+    if Path(NUMBA_SEED).is_dir():
+        return
+    tmp = NUMBA_SEED + ".building"
+    shutil.rmtree(tmp, ignore_errors=True)
+    req = json.dumps({"kernel_src": task["template"], "task": task, "cases": [task["production"]], "compile": True})
+    env = {**os.environ, "NUMBA_CACHE_DIR": tmp, "NEURON_LOGICAL_NC_CONFIG": "2", "NEURON_PLATFORM_TARGET_OVERRIDE": "trn2",
+           "HALO_CHIP_BUNDLE": CHIP_BUNDLE, "PYTHONPATH": str(REPO_ROOT)}
+    r = subprocess.run([sys.executable, "-m", "trainium_rl.grader.run_kernel"], input=req, text=True, capture_output=True,
+                       env=env, cwd=str(REPO_ROOT), timeout=1800)
+    if "@@RESULT@@" not in r.stdout or not Path(tmp).is_dir():
+        raise RuntimeError(f"warming the chip's numba cache failed: {(r.stderr or r.stdout)[-800:]}")
+    os.replace(tmp, NUMBA_SEED)
 
 
 def grade(task: dict, kernel_src: str, mode: str = "submit") -> dict:
