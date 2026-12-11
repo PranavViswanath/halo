@@ -25,6 +25,7 @@ from halo.environments.sandbox.factory import build_sandbox, warn_if_unisolated
 from halo.environments.sandbox.results import SandboxInfraError
 from halo.hardware import available_cpu_count
 from trainium_rl.emulator.chip_reward import bundle_chip_hash
+from trainium_rl.grader.grade_memory import grade_mem_gb
 from trainium_rl.grader.scoring import (  # noqa: F401 - R_FAIL, score_v2: the environment's and tests' import path
     R_FAIL,
     grade_v2,
@@ -79,26 +80,69 @@ LAUNCHER = (
 
 
 
+GRADE_MEM_FRACTION = 0.9  # of the host's RAM, when TRL_GRADE_MEM_GB does not set the budget
+
+
+def _live_rss_gb() -> float:
+    """resident memory of every process on the host (the container): what the reservations cannot see, such as a grade
+    above its estimate"""
+    kb = 0
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                with open(f"/proc/{pid}/status") as f:
+                    kb += next((int(line.split()[1]) for line in f if line.startswith("VmRSS:")), 0)
+            except OSError:
+                pass
+    return kb / 2**20
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _held_grades(ledger: Path) -> dict:
+    """the ledger's reservations whose holder still runs (a killed holder's is dropped)"""
+    entries = json.loads(ledger.read_text()) if ledger.exists() else {}
+    return {k: v for k, v in entries.items() if _alive(v["pid"])}
+
+
 @contextmanager
-def _grade_slot() -> Iterator[None]:
-    """Hold one of the host's grade slots (an flock'd file each, shared by every process on the host) for the block;
-    waits for a free one, so the grader's timeout starts only once the grade has its cores."""
-    n = env_int("TRL_GRADE_SLOTS", None) or max(1, available_cpu_count() // CORES_PER_GRADE)
+def _grade_admission(need_gb: float) -> Iterator[None]:
+    """Hold a grade's place on this host for the block, shared by every process on it through a ledger under a file
+    lock: admitted, all at once, when fewer than the host's grade slots run and both the reservations and the live
+    memory leave ``need_gb`` free under the budget (one grade alone always runs). Waits otherwise, so the grader's
+    timeout starts only once the grade has its cores and memory."""
+    slots = env_int("TRL_GRADE_SLOTS", None) or max(1, available_cpu_count() // CORES_PER_GRADE)
+    budget = float(env_str("TRL_GRADE_MEM_GB") or GRADE_MEM_FRACTION * os.sysconf("SC_PAGE_SIZE")
+                   * os.sysconf("SC_PHYS_PAGES") / 2**30)
     SLOT_DIR.mkdir(exist_ok=True)
+    ledger, token = SLOT_DIR / "ledger.json", f"{os.getpid()}-{secrets.token_hex(8)}"
     while True:
-        for i in range(n):
-            f = open(SLOT_DIR / f"{i}.lock", "w")
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                f.close()
-                continue
-            try:
-                yield
-            finally:
-                f.close()  # releases the lock
-            return
+        with open(SLOT_DIR / "ledger.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            entries = _held_grades(ledger)
+            reserved = sum(v["gb"] for v in entries.values())
+            if not entries or (len(entries) < slots and reserved + need_gb <= budget
+                               and _live_rss_gb() + need_gb <= budget):
+                entries[token] = {"pid": os.getpid(), "gb": need_gb}
+                ledger.write_text(json.dumps(entries))
+                break
         time.sleep(SLOT_POLL_S)
+    try:
+        yield
+    finally:
+        with open(SLOT_DIR / "ledger.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            entries = _held_grades(ledger)
+            entries.pop(token, None)
+            ledger.write_text(json.dumps(entries))
 
 
 @functools.cache
@@ -125,7 +169,7 @@ def execute(kernel_src: str, task: dict, cases: list[dict], compile_: bool = Tru
     req = json.dumps(
         {"kernel_src": kernel_src, "task": task, "cases": cases, "compile": compile_, "stop_on_fail": True, "nonce": nonce}
     )
-    with _grade_slot():
+    with _grade_admission(grade_mem_gb(task)):
         r = _sandbox(task["memory_limit_mb"]).run(LAUNCHER, stdin=req, timeout=timeout, language="python", files=_sources())
     if r.error:
         raise SandboxInfraError(f"grader sandbox failed: {r.error}")

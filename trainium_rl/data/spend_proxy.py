@@ -2,8 +2,10 @@
 usage accounting) is added to a ledger, and once the ledger reaches the cap every further request is refused with
 HTTP 402, so the episode ends instead of spending. Worst overrun: the requests already in flight when the cap is hit.
 
-python -m trainium_rl.data.spend_proxy --cap_usd 10 --port 8765 --ledger <path.jsonl>
-then point the eval at --base_url http://127.0.0.1:8765/v1. Reads OPENROUTER_API_KEY from the environment.
+python -m trainium_rl.data.spend_proxy --cap_usd 10 --port 8765 --ledger <path.jsonl> [--shared_dict <name> --shared_key <k>]
+then point the eval at --base_url http://127.0.0.1:8765/v1. Reads OPENROUTER_API_KEY from the environment. With
+--shared_dict, every proxy of a run writes its spend under its own key of one modal.Dict and admits a request only while
+the sum stays under the cap, so the cap holds over every container's proxy.
 """
 
 import argparse
@@ -39,6 +41,26 @@ class Ledger:
                 f.write(json.dumps({"t": time.time(), "model": model, "cost": float(cost),
                                     "prompt_tokens": usage.get("prompt_tokens"),
                                     "completion_tokens": usage.get("completion_tokens"), "spent": self.spent}) + "\n")
+
+
+class SharedLedger(Ledger):
+    """A Ledger whose cap counts every proxy of the run: ``shared`` maps each proxy's key to its spend (a modal.Dict
+    across containers; any mapping with item assignment and values()). Worst overrun: the requests every proxy has in
+    flight when the sum reaches the cap."""
+
+    def __init__(self, cap_usd: float, path: str, shared, key: str):
+        super().__init__(cap_usd, path)
+        self.shared, self.key = shared, key
+        # a proxy restarted elsewhere (a preempted container) has no ledger file: its earlier spend lives in shared
+        self.spent = max(self.spent, float(shared.get(key, 0.0)))
+        self.shared[key] = self.spent
+
+    def admit(self) -> bool:
+        return sum(self.shared.values()) < self.cap
+
+    def record(self, model: str, usage: dict) -> None:
+        super().record(model, usage)
+        self.shared[self.key] = self.spent
 
 
 def build_handler(ledger: Ledger, key: str):
@@ -88,9 +110,19 @@ def main() -> None:
     ap.add_argument("--cap_usd", type=float, required=True)
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--ledger", required=True)
+    ap.add_argument("--shared_dict", default=None, help="modal.Dict every proxy of the run adds its spend to")
+    ap.add_argument("--shared_key", default=None, help="this proxy's key in --shared_dict")
     a = ap.parse_args()
     key = os.environ["OPENROUTER_API_KEY"]
-    ledger = Ledger(a.cap_usd, a.ledger)
+    if a.shared_dict:
+        if not a.shared_key:
+            raise SystemExit("--shared_dict needs --shared_key, this proxy's own entry in it")
+        import modal  # noqa: PLC0415 - Modal only where proxies in many containers share one cap
+
+        ledger = SharedLedger(a.cap_usd, a.ledger, modal.Dict.from_name(a.shared_dict, create_if_missing=True),
+                              a.shared_key)
+    else:
+        ledger = Ledger(a.cap_usd, a.ledger)
     print(f"spend proxy on 127.0.0.1:{a.port}: cap ${a.cap_usd:.2f}, already spent ${ledger.spent:.2f}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", a.port), build_handler(ledger, key)).serve_forever()
 
