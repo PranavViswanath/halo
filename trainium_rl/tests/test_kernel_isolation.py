@@ -132,3 +132,14 @@ def test_a_compiled_program_and_its_links_to_the_compilers_tables_are_copied(tmp
     RK._copy_program(str(src), str(tmp_path / "copy"), None)
     copied = tmp_path / "copy" / "programs" / "act.json"
     assert stat.S_ISREG(os.lstat(copied).st_mode) and copied.read_bytes() == open(table, "rb").read()
+
+
+def test_worker_uids_follow_the_namespace_map():
+    full = [(0, 0, 4294967295)]
+    runpod = [(0, 655360, 65536)]
+    assert RK.resolve_worker_uids(full, full) == RK.WORKER_UIDS
+    assert RK.resolve_worker_uids(runpod, runpod) == RK.WORKER_UIDS_LOW
+    with pytest.raises(RuntimeError, match="maps neither"):
+        RK.resolve_worker_uids([(0, 1000, 1000)], [(0, 1000, 1000)])
+    with pytest.raises(RuntimeError, match="maps neither"):  # uids mapped, gids not: setgid would fail
+        RK.resolve_worker_uids(runpod, [(0, 1000, 1000)])

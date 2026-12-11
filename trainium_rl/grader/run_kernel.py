@@ -16,6 +16,7 @@ import importlib.util
 import inspect
 import json
 import re
+import pwd
 import secrets
 import shutil
 import signal
@@ -43,6 +44,8 @@ MAX_MSG = 1500
 # Model code runs only in kernel_worker, as a uid of its own per grade when the grader is root (no jail confines it):
 # drawn from a range no account uses, so it owns nothing on the host and no other grade's worker shares it
 WORKER_UIDS = (200_000, 400_000)
+# a user namespace that maps only uids 0..65535 (RunPod's containers): above system and login accounts, below nobody
+WORKER_UIDS_LOW = (20_000, 60_000)
 WORKER_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernel_worker.py")
 MAX_OUTPUTS = 16
 WORKER_TMP = "/tmp"  # world-traversable and sticky: each worker's directory below it is its own uid's
@@ -214,10 +217,38 @@ def production_regime_checks(task: dict, judge_fn=None, extra=None) -> list[tupl
     return out
 
 
+def _id_map(path: str) -> list[tuple[int, int, int]]:
+    """this process's user namespace map (inside, outside, count) per row"""
+    with open(path) as f:
+        return [tuple(int(v) for v in line.split()) for line in f if line.strip()]
+
+
+def resolve_worker_uids(uid_map: list[tuple[int, int, int]], gid_map: list[tuple[int, int, int]]) -> tuple[int, int]:
+    """the worker uid range every uid and gid of which the namespace maps: WORKER_UIDS, else WORKER_UIDS_LOW; raises
+    when neither is mapped (setuid to an unmapped id fails, so no worker could run)"""
+    def mapped(lo: int, hi: int) -> bool:
+        return all(any(inside <= lo and hi <= inside + count for inside, _, count in rows) for rows in (uid_map, gid_map))
+
+    for lo, hi in (WORKER_UIDS, WORKER_UIDS_LOW):
+        if mapped(lo, hi):
+            return lo, hi
+    raise RuntimeError(f"this user namespace maps neither {WORKER_UIDS} nor {WORKER_UIDS_LOW} as uids and gids "
+                       f"(uid_map {uid_map}, gid_map {gid_map}): model code cannot get a uid of its own; run the grader "
+                       "where one of them is mapped, or under bubblewrap")
+
+
 def _worker_uid() -> int | None:
-    """a fresh unprivileged uid for this grade's worker when the grader runs as root, else None (a bubblewrap jail or a
-    developer's single-user machine)"""
-    return secrets.randbelow(WORKER_UIDS[1] - WORKER_UIDS[0]) + WORKER_UIDS[0] if os.geteuid() == 0 else None
+    """a fresh unprivileged uid for this grade's worker when the grader runs as root, no account's, else None (a
+    bubblewrap jail or a developer's single-user machine)"""
+    if os.geteuid() != 0:
+        return None
+    lo, hi = resolve_worker_uids(_id_map("/proc/self/uid_map"), _id_map("/proc/self/gid_map"))
+    while True:
+        uid = secrets.randbelow(hi - lo) + lo
+        try:
+            pwd.getpwuid(uid)
+        except KeyError:
+            return uid
 
 
 def _running_as(uid: int) -> list[int]:
