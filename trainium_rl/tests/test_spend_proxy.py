@@ -108,3 +108,15 @@ def test_any_other_refusal_reaches_the_client_at_once(tmp_path, monkeypatch):
         assert _post(server)[0] == 402 and len(calls) == 1
     finally:
         server.shutdown()
+
+
+def test_proxies_on_different_hosts_share_one_cap_through_a_shared_directory(tmp_path):
+    shares = tmp_path / "shares"
+    a = SharedLedger(10.0, str(tmp_path / "a.jsonl"), SP.DirectoryShares(str(shares)), "pod-a")
+    b = SharedLedger(10.0, str(tmp_path / "b.jsonl"), SP.DirectoryShares(str(shares)), "pod-b")
+    SP.DirectoryShares(str(shares))["modal"] = 6.0  # what the run spent before it moved hosts
+    a.record("m", {"cost": 2.0})
+    assert a.admit() and b.admit()
+    b.record("m", {"cost": 2.5})
+    assert not a.admit() and not b.admit()
+    assert sorted(SP.DirectoryShares(str(shares)).values()) == [2.0, 2.5, 6.0]

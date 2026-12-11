@@ -66,6 +66,31 @@ class SharedLedger(Ledger):
         self.shared[self.key] = self.spent
 
 
+class DirectoryShares:
+    """SharedLedger's shared mapping on a filesystem every proxy of the run mounts (a network volume): one file per
+    proxy, written whole (temp file, then rename), so a reader sees each proxy's last total and never a torn one"""
+
+    def __init__(self, root: str):
+        self.root = root
+        os.makedirs(root, exist_ok=True)
+
+    def __setitem__(self, key: str, value: float) -> None:
+        tmp = os.path.join(self.root, f".{key}.tmp")
+        with open(tmp, "w") as f:
+            f.write(repr(float(value)))
+        os.replace(tmp, os.path.join(self.root, key))
+
+    def get(self, key: str, default: float = 0.0) -> float:
+        try:
+            with open(os.path.join(self.root, key)) as f:
+                return float(f.read())
+        except FileNotFoundError:
+            return default
+
+    def values(self) -> list[float]:
+        return [self.get(k) for k in os.listdir(self.root) if not k.startswith(".")]
+
+
 def build_handler(ledger: Ledger, key: str):
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code: int, body: dict) -> None:

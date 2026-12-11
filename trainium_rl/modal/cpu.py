@@ -12,9 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
 import time
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import modal
@@ -23,8 +21,20 @@ WORKSPACE = "/workspace"
 # the checkout on the client; in a container this module sits alone under /root and the repo is the image's /workspace
 REPO = Path(__file__).resolve().parents[2] if modal.is_local() else Path(WORKSPACE)
 sys.path.insert(0, str(REPO))
-from trainium_rl.data.spend_proxy import SharedLedger, build_handler  # noqa: E402 - the repo is on the path only from here
-from trainium_rl.grader.grade_memory import grade_mem_gb  # noqa: E402
+from trainium_rl.eval.episode_runs import (  # noqa: E402 - the repo is on the path only from here
+    HEAVY_CHUNK,
+    PLAN_MEM_GB,
+    RECIPE,
+    TEACHER_MAX_TOKENS,
+    plan_parts,
+    run_dir,
+    run_part,
+    sandbox_backend,
+    select_rows,
+    spend_proxy,
+    teacher_args,
+    teacher_env,
+)
 
 HALO_TAG = "1.3.0"
 NEURON_INDEX = "https://pip.repos.neuron.amazonaws.com"
@@ -66,15 +76,6 @@ def _in_child(code: str, arg: str, timeout: int, as_mb: int | None = None) -> di
     if i < 0:
         return {"error": (r.stderr or r.stdout)[-2000:], "returncode": r.returncode}
     return json.loads(r.stdout[i + len("@@OUT@@"):].split("\n", 1)[0])
-
-
-def _sandbox_backend() -> str:
-    """bubblewrap where Halo's own bubblewrap sandbox can be built here (its construction checks every namespace the
-    jail uses; gVisor refuses the cgroup one), else a local subprocess"""
-    probe = "from halo.environments.sandbox.factory import build_sandbox; build_sandbox('bubblewrap')"
-    ok = subprocess.run([sys.executable, "-c", probe], capture_output=True, cwd=WORKSPACE,
-                        env={**os.environ, "PYTHONPATH": WORKSPACE}).returncode == 0
-    return "bubblewrap" if ok else "local"
 
 
 IDS_CODE = """
@@ -183,7 +184,7 @@ def baseline(task_id: str, as_mb: int = AS_MB) -> dict:
 @app.function(image=image, cpu=float(CORES // 2), memory=(16384, 196608), timeout=TASK_TIMEOUT_S, max_containers=64)
 def dropin_one(task_json: str) -> dict:
     _prepare()
-    backend = _sandbox_backend()
+    backend = sandbox_backend(WORKSPACE)
     os.environ["HALO_SANDBOX_BACKEND"] = backend
     Path("/tmp/task.json").write_text(task_json)
     out = _in_child(DROPIN_CODE, "/tmp/task.json", TASK_TIMEOUT_S)
@@ -197,83 +198,22 @@ WORKER_CPU = (2.0, 16.0)
 WORKER_MEMORY = (16384, 262144)
 WORKER_GRADE_MEM_GB = 240  # grade.py admits grades by their reserved memory under this, below the 256 GB limit
 WORKER_GRADE_SLOTS = 4  # grades at once by CPU: 4 x 8 threads on 16 cores keeps a contended grade within 2x its own time
-HEAVY_CHUNK = 2  # episodes per input for a task whose grade reserves over a quarter of a worker's memory
-RECIPE = "trainium_rl/recipes/grpo-gptoss20b-nki-lora.yaml"
 volume = modal.Volume.from_name("trainium-rl", create_if_missing=True, version=2)
 VOLUME_ROOT = "/mnt/trl"
 PROXY_PORT = 8765
-# per-turn output cap by default: OpenRouter holds credit for each request's cap while it runs (Kimi's turns: p99 10k,
-# 1 in 354 above 16k; gpt-oss-120b's reach 32k and cost little to hold, so it runs at --max-tokens 32000)
-TEACHER_MAX_TOKENS = 16000
-# a long teacher turn runs for minutes: the client outwaits the proxy (spend_proxy's credit and upstream waits), so it
-# never abandons and re-sends a generation that is still being billed
-TEACHER_REQUEST_TIMEOUT_S = 2700  # > the proxy's credit wait (600 s) + its upstream wait (1800 s)
-# the teacher's budget goes to the frontier kinds first (attention, decode, MoE, fp8 and MLP blocks), Level-1 ops last
-FAMILY_PRIORITY = ("f", "s", "c", "d", "e", "a", "b", "l")
-
-
-def _child_env(extra: dict) -> dict:
-    """this process's environment for a child, the workspace on its path ahead of what the runtime set there"""
-    path = os.pathsep.join(p for p in (WORKSPACE, os.environ.get("PYTHONPATH", "")) if p)
-    return {**os.environ, "PYTHONPATH": path, **extra}
-
-
-def _ensure_engine_cache(env: dict) -> float:
-    """the chip engine cache built once per container (a reused container keeps it): seconds spent building"""
-    ok = subprocess.run([sys.executable, "-c", "from trainium_rl.grader.grade import verify_engine_cache as v; v()"],
-                        cwd=WORKSPACE, env=env, capture_output=True).returncode == 0
-    if ok:
-        return 0.0
-    t0 = time.time()
-    subprocess.run([sys.executable, "-m", "trainium_rl.grader.warm"], check=True, cwd=WORKSPACE, env=env)
-    return time.time() - t0
 
 
 def _episodes(row: str, name: str, part: str, num_samples: int, env_kwargs: str, base_url: str, model: str,
               extra_args: list[str], extra_env: dict) -> dict:
-    """One input's judged episodes: Halo's eval command (eval_nki) on one task, ``num_samples`` episodes at once, each
-    graded here by the reward's own grader. Results, trajectories, log and records land on the Volume as
-    runs/<name>/<part>.*, written when the input ends; an input whose results are already there is skipped, so a rerun
-    resumes a stopped run."""
+    """one input (episode_runs.run_part) on this worker, the Volume reloaded before and committed after"""
     _prepare()
     volume.reload()
-    out = Path(f"{VOLUME_ROOT}/runs/{name}")
-    out.mkdir(parents=True, exist_ok=True)
-    for d in (out.parent, out):  # model code runs as a uid of its own (run_kernel): it must not write the results
-        os.chmod(d, 0o755)
-        if os.stat(d).st_mode & 0o022:
-            raise RuntimeError(f"{d} stays writable by other users on this Volume: model code could write the results")
-    if (out / f"{part}.json").exists():
-        return {"part": part, "skipped": True}
-    # the teacher's key stays with its proxy: model-written code under the local sandbox can read this environment
-    env = {k: v for k, v in _child_env(extra_env).items() if k != "OPENROUTER_API_KEY"}
-    # Halo's own sandbox gate sizes itself from the CPUs it sees, which under a CPU request below the limit can be the
-    # request: pinned to the grade slots so it never queues grades the admission let through
-    env.update({"HALO_SANDBOX_BACKEND": _sandbox_backend(), "TRL_GRADE_SLOTS": str(WORKER_GRADE_SLOTS),
-                "HALO_SANDBOX_MAX_CONCURRENCY": str(WORKER_GRADE_SLOTS),
-                "TRL_GRADE_MEM_GB": str(WORKER_GRADE_MEM_GB), "TRAINIUM_RECORDS_DIR": str(out / f"records_{part}"),
-                "HALO_ALARM_LEDGER": str(out / f"alarms_{part}.jsonl")})
-    warm_s = _ensure_engine_cache(env)
-    Path("/tmp/rows.jsonl").write_text(row)
-    cmd = [sys.executable, "-m", "trainium_rl.eval.eval_nki", "--env_type", "nki_kernel", "--dataset", "/tmp/rows.jsonl",
-           "--split", "train", "--id_field", "task_id", "--group_by", "family", "--base_url", base_url, "--model", model,
-           "--num_examples", "0", "--num_samples", str(num_samples), "--max_workers", str(num_samples),
-           "--env_kwargs", env_kwargs, "--output_path", str(out / f"{part}.json.tmp"),
-           "--save_trajectories", str(out / f"{part}.jsonl"), *extra_args]
-    t0 = time.time()
-    tail: list[str] = []
-    with open(out / f"{part}.log", "w") as log:
-        p = subprocess.Popen(cmd, cwd=WORKSPACE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        for line in p.stdout:  # streamed to the container log (modal app logs) as the episodes run
-            print(f"[{part}] {line}", end="", flush=True)
-            log.write(line)
-            tail = (tail + [line])[-40:]
-        returncode = p.wait()
-    if returncode == 0:
-        os.replace(out / f"{part}.json.tmp", out / f"{part}.json")  # present only once the input finished
-    volume.commit()
-    return {"part": part, "returncode": returncode, "warm_s": round(warm_s), "eval_s": round(time.time() - t0),
-            "sandbox": env["HALO_SANDBOX_BACKEND"], "tail": "".join(tail)[-3000:]}
+    out = run_dir(Path(VOLUME_ROOT), name)
+    try:
+        return run_part(row, out, part, num_samples, env_kwargs, base_url, model, extra_args, extra_env, WORKSPACE,
+                        WORKER_GRADE_SLOTS, WORKER_GRADE_MEM_GB)
+    finally:
+        volume.commit()
 
 
 @app.function(image=image, cpu=WORKER_CPU, memory=WORKER_MEMORY, timeout=12 * 3600, volumes={VOLUME_ROOT: volume},
@@ -288,58 +228,19 @@ def census_part(row: str, base_url: str, name: str, part: str, num_samples: int,
 def teacher_part(row: str, model: str, name: str, part: str, num_samples: int, env_kwargs: str, cap_usd: float,
                  max_turns: int, provider: str, max_tokens: int) -> dict:
     """a teacher on OpenRouter through a spend proxy served from this process (where Modal is importable); every proxy
-    of the run adds its spend to one modal.Dict and refuses requests once the run's sum reaches ``cap_usd``
-    (spend_proxy.SharedLedger). Its ledger is written to /tmp while the input runs (a Volume refuses reload() with a file
-    open on it) and copied to runs/<name>/ at the end."""
+    of the run adds its spend to one modal.Dict and refuses requests once the run's sum reaches ``cap_usd``. Its ledger is
+    written to /tmp while the input runs (a Volume refuses reload() with a file open on it) and copied to runs/<name>/."""
     _prepare()
     ledger_path = f"/tmp/spend_{part}.jsonl"
-    ledger = SharedLedger(cap_usd, ledger_path, modal.Dict.from_name(f"trl-spend-{name}", create_if_missing=True), part)
-    server = ThreadingHTTPServer(("127.0.0.1", PROXY_PORT), build_handler(ledger, os.environ["OPENROUTER_API_KEY"]))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    shared = modal.Dict.from_name(f"trl-spend-{name}", create_if_missing=True)
     try:
-        return _episodes(row, name, part, num_samples, env_kwargs, f"http://127.0.0.1:{PROXY_PORT}/v1", model,
-                         ["--max_tokens", str(max_tokens), "--max_turns", str(max_turns),
-                          "--request_timeout", str(TEACHER_REQUEST_TIMEOUT_S)],
-                         {"HALO_EVAL_EXTRA_BODY": json.dumps({"provider": json.loads(provider)} if provider else {})})
+        with spend_proxy(cap_usd, ledger_path, shared, part, PROXY_PORT, os.environ["OPENROUTER_API_KEY"]) as url:
+            return _episodes(row, name, part, num_samples, env_kwargs, url, model, teacher_args(max_tokens, max_turns),
+                             teacher_env(provider))
     finally:
-        server.shutdown()
-        server.server_close()
         if Path(ledger_path).exists():
             shutil.copy(ledger_path, f"{VOLUME_ROOT}/runs/{name}/spend_{part}.jsonl")
             volume.commit()
-
-
-def _select_rows(splits: str, families: str, per_family: int) -> list[str]:
-    rows = [line for s in splits.split(",") for line in open(REPO / "trainium_rl" / "data" / s / f"{s}.jsonl")]
-    if families:
-        rows = [r for r in rows if json.loads(r)["family"] in families.split(",")]
-    if per_family:
-        seen: dict[str, int] = {}
-        keep = []
-        for r in rows:
-            f = json.loads(r)["family"]
-            if seen.get(f, 0) < per_family:
-                seen[f] = seen.get(f, 0) + 1
-                keep.append(r)
-        rows = keep
-    return rows
-
-
-def _parts(rows: list[str], num_samples: int, heavy_chunk: int) -> list[tuple[str, str, int]]:
-    """(row, part name, episodes) per input, frontier families first: a task in one input, or a heavy task (its grade
-    reserves over a quarter of a worker's memory) in chunks of ``heavy_chunk`` episodes, so its grades spread over
-    workers instead of queueing behind one another in one"""
-    def rank(r: str) -> tuple:
-        t = json.loads(json.loads(r)["answer"])
-        return FAMILY_PRIORITY.index(t["family"][0]), -t["template_score_sec"]
-
-    out = []
-    for r in sorted(rows, key=rank):
-        t = json.loads(json.loads(r)["answer"])
-        k = heavy_chunk if grade_mem_gb(t) > WORKER_GRADE_MEM_GB / 4 else num_samples
-        for c, start in enumerate(range(0, num_samples, k)):
-            out.append((r if r.endswith("\n") else r + "\n", f"{t['id']}__c{c}", min(k, num_samples - start)))
-    return out
 
 
 def _report(results) -> None:
@@ -358,7 +259,8 @@ def census(name: str, base_url: str, splits: str = "train,dev", num_samples: int
     episodes each, one input per task (heavy tasks in chunks); ``effort`` overrides the recipe's reasoning effort (none
     by default: the census measures what RL starts from); ``families`` / ``per_family`` cut a pilot. Launch with
     ``modal run --detach`` so the run outlives this client; rerunning the same name resumes it."""
-    parts = _parts(_select_rows(splits, families, per_family), num_samples, HEAVY_CHUNK)
+    rows = select_rows(REPO / "trainium_rl" / "data", splits, families, per_family)
+    parts = plan_parts(rows, num_samples, HEAVY_CHUNK, PLAN_MEM_GB)
     env_kwargs = json.dumps({"reasoning_effort": effort} if effort else {})
     print(f"census {name}: {len(parts)} inputs, {sum(k for _, _, k in parts)} episodes, effort {effort or 'recipe'}",
           flush=True)
@@ -373,7 +275,8 @@ def teacher(name: str, model: str, cap_usd: float, splits: str = "train", num_sa
     """A teacher's episodes on the train tasks, frontier families first, under one dollar cap over every container;
     ``provider`` is OpenRouter's routing object as JSON (Kimi: third-party bf16/fp8 hosts only). Launch with
     ``modal run --detach``; rerunning the same name resumes it and its spend."""
-    parts = _parts(_select_rows(splits, families, per_family), num_samples, 1)
+    rows = select_rows(REPO / "trainium_rl" / "data", splits, families, per_family)
+    parts = plan_parts(rows, num_samples, 1, PLAN_MEM_GB)
     env_kwargs = json.dumps({"reasoning_effort": effort})
     print(f"teacher {name} ({model}): {len(parts)} inputs, cap ${cap_usd}", flush=True)
     _report(teacher_part.starmap([(r, model, name, part, k, env_kwargs, cap_usd, max_turns, provider, max_tokens)
@@ -385,7 +288,7 @@ def checks(pytest_args: str = "trainium_rl/tests -q -x -p no:cacheprovider") -> 
     """The package's tests and the Halo selftest (run_eval.sh --selftest, the judges' first command) on a clean
     container of the public image, the engine cache built first as a launch builds it."""
     _prepare()
-    env = {**os.environ, "PYTHONPATH": WORKSPACE, "HALO_SANDBOX_BACKEND": _sandbox_backend()}
+    env = {**os.environ, "PYTHONPATH": WORKSPACE, "HALO_SANDBOX_BACKEND": sandbox_backend(WORKSPACE)}
     out = {"sandbox": env["HALO_SANDBOX_BACKEND"]}
     for key, cmd in (("selftest", ["bash", "trainium_rl/eval/run_eval.sh", "--selftest"]),
                      ("warm", [sys.executable, "-m", "trainium_rl.grader.warm"]),
