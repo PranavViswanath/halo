@@ -242,7 +242,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
             for k in ("correct", "objective", "pct_physical_limit", "speedup", "pred_ns", "baseline_ns", "record_ns", "new_record",
                       "throttle_edge_audit", "dma_transpose_audit", "gpsimd_audit",
                       "roofline_ns", "physical_floor_ns", "stage", "alarm", "unscored", "undefined", "failure",
-                      "compiler_crash", "perf_sim_ns")
+                      "compiler_crash", "perf_sim_ns", "quarantine")
         }
         trajectory.info["grade"]["engine"] = (result.get("chip") or {}).get("engine")  # fast, or the reference fallback
         trajectory.info["_submitted_code"] = kernel

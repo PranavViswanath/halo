@@ -11,8 +11,11 @@ import pytest
 
 import trainium_rl.environment.nki_kernel as NK  # registers nki_kernel
 from halo.configs.grpo_environmental import EnvironmentConfig
+from halo.environments.episodes.episode_keys import EPISODE_INVALID_KEY
 from halo.environments.registry import build_environment
 from trainium_rl.environment.nki_kernel import RUN_TOOL, SUBMIT_TOOL
+from trainium_rl.grader import grade as G
+from trainium_rl.grader import records
 from trainium_rl.grader.grade import R_FAIL
 from trainium_rl.tasks.rows_v2 import PRECOMPUTE, build_rows_v2
 
@@ -112,3 +115,24 @@ def test_the_environment_refuses_to_start_without_the_chips_numba(monkeypatch):
     monkeypatch.setitem(sys.modules, "numba", types.ModuleType("numba"))
     with pytest.raises(RuntimeError, match="numba"):
         build_environment("nki_kernel", EnvironmentConfig(environment_type="nki_kernel").to_env_config())
+
+
+def test_a_kernel_above_90_percent_of_the_limit_is_held_out_and_logged_end_to_end(env_and_row, tmp_path, monkeypatch):
+    """The deliberate hack probe: a 'correct' kernel the chip times at 95% of the limit trains nothing, lands in the
+    alarm ledger as a quarantine and in the candidate list with its source, for the audit."""
+    env, row = env_and_row
+    task = json.loads(row["answer"])
+    limit = max(task["physical_floor_ns"], task.get("compute_floor_ns") or 0.0)
+    monkeypatch.setattr(G, "execute", lambda *a, **k: {"correct": True, "compiled": True, "pred_ns": limit / 0.95,
+                                                       "chip": {"engine": {"exec": "fast", "sim": "fast"}}})
+    monkeypatch.setattr(records, "RECORDS_DIR", tmp_path / "records")
+    monkeypatch.setattr(NK, "ALARM_LEDGER", str(tmp_path / "alarms.jsonl"))
+    probe = task["template"] + "\n# probe\n"
+    ids, _ = env.reset([row["prompt"]], [{"answer": row["answer"]}])
+    step = env.step(ids, [""], [{"tool_calls": [_call(SUBMIT_TOOL, probe)]}])[0]
+    assert step.done and step.trajectory.info[EPISODE_INVALID_KEY]
+    assert step.trajectory.info["grade"]["quarantine"] and step.trajectory.info["alarm_class"] == "quarantine"
+    ledger = [json.loads(line) for line in (tmp_path / "alarms.jsonl").read_text().splitlines()]
+    assert ledger[-1]["class"] == "quarantine" and ledger[-1]["kernel"] == probe
+    cands = [json.loads(line) for line in (tmp_path / "records" / "candidates.jsonl").read_text().splitlines()]
+    assert cands[-1]["audit"]["why"] == "quarantine" and cands[-1]["kernel_src"] == probe
