@@ -341,19 +341,25 @@ def _parts(rows: list[str], num_samples: int, heavy_chunk: int) -> list[tuple[st
 
 
 def _report(results) -> None:
+    """one JSON line per finished input (its log's tail apart), as each finishes"""
     for res in results:
-        print(json.dumps(res if isinstance(res, dict) else {"error": str(res)})[:2000], flush=True)
+        res = res if isinstance(res, dict) else {"error": f"{type(res).__name__}: {res}"}
+        print(json.dumps({k: v for k, v in res.items() if k != "tail"}), flush=True)
+        if res.get("returncode"):
+            print(res.get("tail", "")[-1500:], flush=True)
 
 
 @app.local_entrypoint()
-def census(name: str, base_url: str, splits: str = "train,dev", num_samples: int = 8, effort: str = "high",
+def census(name: str, base_url: str, splits: str = "train,dev", num_samples: int = 8, effort: str = "",
            families: str = "", per_family: int = 0) -> None:
-    """The base model on the RL tasks (data/<split>/<split>.jsonl), ``num_samples`` episodes each, one input per task
-    (heavy tasks in chunks); ``families`` / ``per_family`` cut a pilot. Launch with ``modal run --detach`` so the run
-    outlives this client; rerunning the same name resumes it."""
+    """The base model on the RL tasks (data/<split>/<split>.jsonl) under the RL recipe's contract, ``num_samples``
+    episodes each, one input per task (heavy tasks in chunks); ``effort`` overrides the recipe's reasoning effort (none
+    by default: the census measures what RL starts from); ``families`` / ``per_family`` cut a pilot. Launch with
+    ``modal run --detach`` so the run outlives this client; rerunning the same name resumes it."""
     parts = _parts(_select_rows(splits, families, per_family), num_samples, HEAVY_CHUNK)
-    env_kwargs = json.dumps({"reasoning_effort": effort})
-    print(f"census {name}: {len(parts)} inputs, {sum(k for _, _, k in parts)} episodes, effort {effort}", flush=True)
+    env_kwargs = json.dumps({"reasoning_effort": effort} if effort else {})
+    print(f"census {name}: {len(parts)} inputs, {sum(k for _, _, k in parts)} episodes, effort {effort or 'recipe'}",
+          flush=True)
     _report(census_part.starmap([(r, base_url, name, part, k, env_kwargs) for r, part, k in parts],
                                 return_exceptions=True, order_outputs=False))
 
