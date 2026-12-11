@@ -237,6 +237,10 @@ def _episodes(row: str, name: str, part: str, num_samples: int, env_kwargs: str,
     volume.reload()
     out = Path(f"{VOLUME_ROOT}/runs/{name}")
     out.mkdir(parents=True, exist_ok=True)
+    for d in (out.parent, out):  # model code runs as a uid of its own (run_kernel): it must not write the results
+        os.chmod(d, 0o755)
+        if os.stat(d).st_mode & 0o022:
+            raise RuntimeError(f"{d} stays writable by other users on this Volume: model code could write the results")
     if (out / f"{part}.json").exists():
         return {"part": part, "skipped": True}
     # the teacher's key stays with its proxy: model-written code under the local sandbox can read this environment

@@ -41,6 +41,7 @@ SANDBOX_SOURCES = (
     "trainium_rl/__init__.py",
     "trainium_rl/grader/__init__.py",
     "trainium_rl/grader/run_kernel.py",
+    "trainium_rl/grader/kernel_worker.py",
     "trainium_rl/grader/compile_cache.py",
     "trainium_rl/tasks/__init__.py",
     "trainium_rl/tasks/v2.py",
@@ -179,7 +180,12 @@ def execute(kernel_src: str, task: dict, cases: list[dict], compile_: bool = Tru
     marker = r.stdout.rfind(tag)
     if marker < 0:
         return {"stage": "crash", "error": (r.error or r.agent_fault or r.stderr or r.stdout)[-1500:]}
-    return json.loads(r.stdout[marker + len(tag) :].split("\n", 1)[0])
+    result = json.loads(r.stdout[marker + len(tag) :].split("\n", 1)[0])
+    # unjailed and root, model code must have run as a uid of its own (run_kernel's worker), or it could reach the grader
+    unjailed_root = (env_str("HALO_SANDBOX_BACKEND") or "local").lower() == "local" and os.geteuid() == 0
+    if unjailed_root and result.get("stage") == "done" and result.get("isolation") != "uid":
+        raise SandboxInfraError(f"model code ran without its own uid ({result.get('isolation')!r}) on an unjailed root host")
+    return result
 
 
 @functools.cache

@@ -12,20 +12,27 @@ import os
 os.environ["NEURON_PLATFORM_TARGET_OVERRIDE"] = "trn2"
 
 import glob
+import importlib.util
+import inspect
 import json
 import re
+import secrets
 import shutil
+import signal
+import stat
+import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
-import nki
 from nki.compiler.frontend import TracerFrontend
 import nki.compiler.ncc_driver as ncc_driver
 from nki.framework.compiled import CompileKernel
 
 from trainium_rl.grader import compile_cache
-from trainium_rl.emulator.chip_reward import chip_outputs, chip_time
+from trainium_rl.grader.kernel_worker import read_array, write_array
+from trainium_rl.emulator.chip_reward import chip_outputs, chip_time, find_bundle_faults
 from trainium_rl.tasks import v2
 
 # Trainium2 serves a rank on one logical core of two physical NeuronCores (LNC=2): the kernel runs as a launch grid of
@@ -33,6 +40,12 @@ from trainium_rl.tasks import v2
 LNC = 2
 HEADER = "import numpy as np\nimport nki\nimport nki.isa as nisa\nimport nki.language as nl\n"
 MAX_MSG = 1500
+# Model code runs only in kernel_worker, as a uid of its own per grade when the grader is root (no jail confines it):
+# drawn from a range no account uses, so it owns nothing on the host and no other grade's worker shares it
+WORKER_UIDS = (200_000, 400_000)
+WORKER_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernel_worker.py")
+MAX_OUTPUTS = 16
+WORKER_TMP = "/tmp"  # world-traversable and sticky: each worker's directory below it is its own uid's
 
 
 def _short(exc: BaseException) -> str:
@@ -62,15 +75,6 @@ def with_inplace(out, run_args, inplace):
     if not inplace:
         return out
     return (*(out if isinstance(out, tuple) else (out,)), *(run_args[i] for i in inplace))
-
-
-def _load_kernel(src: str):
-    ns: dict = {}
-    exec(compile(HEADER + src, "<kernel>", "exec"), ns)
-    k = ns.get("kernel")
-    if k is None:
-        raise NameError("no function named `kernel` is defined")
-    return k
 
 
 def judge(task: dict, case: dict, out, ref, args) -> dict:
@@ -122,6 +126,14 @@ def compile_and_emulate(fn, args: list, production=None, check=None, src=None, r
     out["compile_cache_hit"] = hit
     if os.path.exists(os.path.join(art, "_compile_error.txt")):
         out["compile_error"] = open(os.path.join(art, "_compile_error.txt")).read()
+    prod_args = production[1] if production is not None else args
+    return emulate_compiled(art, fn, prod_args, out, check, src, regimes, inplace)
+
+
+def emulate_compiled(art: str, fn, prod_args: list, out: dict, check=None, src=None, regimes=(), inplace=()) -> dict:
+    """The compiled program in ``art`` timed and judged on the digital Trainium2 (compile_and_emulate's second half);
+    ``fn`` only names the inputs (its signature). Removes ``art``. A bundle that no longer matches its manifest is an
+    alarm, checked on every grade."""
     progs = glob.glob(os.path.join(art, "**", "*after-hbm_usage*.json"), recursive=True)
     if not progs:
         out["compiled"] = False
@@ -143,10 +155,13 @@ def compile_and_emulate(fn, args: list, production=None, check=None, src=None, r
     os.makedirs(prog_dir)
     for f in progs + glob.glob(os.path.join(art, "**", "perf_sim_at_end_trace*.json"), recursive=True):
         shutil.copy(f, prog_dir)
+    faults = find_bundle_faults()
+    if faults:
+        shutil.rmtree(art, ignore_errors=True)
+        return {**out, "alarm": f"chip bundle differs from its manifest: {'; '.join(faults[:3])}"}
     t0 = time.time()
     # the digital Trainium2 executes the NEFF on the production inputs, times it, and reports undefined behaviour the
     # simulator does not see
-    prod_args = production[1] if production is not None else args
     r = chip_time(art, fn, prod_args, check=None if inplace else check, raw=_raw(src))
     if inplace and check is not None and "ns" in r:
         judged = chip_outputs(art, fn, prod_args, check, raw=_raw(src), inplace=inplace)
@@ -199,52 +214,206 @@ def production_regime_checks(task: dict, judge_fn=None, extra=None) -> list[tupl
     return out
 
 
-def run(req: dict) -> dict:
-    simulate = nki.simulate  # bound before model code runs: module-level code cannot swap it
+def _worker_uid() -> int | None:
+    """a fresh unprivileged uid for this grade's worker when the grader runs as root, else None (a bubblewrap jail or a
+    developer's single-user machine)"""
+    return secrets.randbelow(WORKER_UIDS[1] - WORKER_UIDS[0]) + WORKER_UIDS[0] if os.geteuid() == 0 else None
+
+
+def _running_as(uid: int) -> list[int]:
+    """pids of ``uid``'s processes still running (a killed one whose parent died stays a zombie, holding nothing)"""
+    pids = []
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                with open(f"/proc/{pid}/status") as f:
+                    fields = dict(line.split(":", 1) for line in f if ":" in line)
+                if int(fields["Uid"].split()[0]) == uid and not fields["State"].strip().startswith("Z"):
+                    pids.append(int(pid))
+            except (OSError, KeyError, ValueError):
+                continue
+    return pids
+
+
+def _kill_uid(uid: int) -> None:
+    """every process of ``uid`` killed, so nothing model code started outlives its pass (repeated: one may fork)"""
+    for _ in range(10):
+        alive = _running_as(uid)
+        if not alive:
+            return
+        for pid in alive:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.05)
+
+
+def _run_worker(plan: dict, wdir: str, uid: int | None, timeout: float) -> dict:
+    """kernel_worker on ``plan`` in ``wdir``: as ``uid`` with an empty environment and ``timeout`` seconds; its status
+    (written by model-controlled code: every field is checked where it is read)"""
+    with open(os.path.join(wdir, "plan.json"), "w") as f:
+        json.dump(plan, f)
+    with open(WORKER_SOURCE) as f:
+        source = f.read()
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": wdir, "TMPDIR": wdir, "LANG": "C.UTF-8"}
+    who = {"user": uid, "group": uid, "extra_groups": []} if uid is not None else {}
+    with open(os.path.join(wdir, "worker.log"), "w") as log:
+        p = subprocess.Popen([sys.executable, "-I", "-c", source, "plan.json"], cwd=wdir, env=env,
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **who)
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            return {"error": f"the kernel's pass exceeded {timeout:.0f} s"}
+        finally:
+            if uid is not None:
+                _kill_uid(uid)
+    try:
+        with open(os.path.join(wdir, "status.json")) as f:
+            status = json.load(f)
+    except (OSError, ValueError):
+        status = None
+    if not isinstance(status, dict):
+        with open(os.path.join(wdir, "worker.log"), errors="replace") as f:
+            return {"error": "the kernel's process ended without a status: " + f.read()[-MAX_MSG:]}
+    return status
+
+
+def _private_dir(uid: int | None) -> str:
+    """the worker's own directory (0700, its uid's), under /tmp: the grader's temp dir (the sandbox's working directory)
+    is root's alone, and a worker could not reach anything below it"""
+    d = tempfile.mkdtemp(prefix="kw_", dir=WORKER_TMP)
+    if uid is not None:
+        os.chown(d, uid, uid)
+    return d
+
+
+def _text(x) -> str:
+    return str(x)[:MAX_MSG]
+
+
+def _worker_outputs(wdir: str, entry: dict):
+    """the outputs one simulated case left, as the kernel returned them (one array or a tuple)"""
+    n = entry.get("outputs")
+    if not isinstance(n, int) or not 1 <= n <= MAX_OUTPUTS:
+        raise ValueError(f"the kernel's process reported {n!r} outputs")
+    outs = [read_array(os.path.join(wdir, f"out_{entry['_i']}_{k}")) for k in range(n)]
+    return tuple(outs) if entry.get("tuple") is True else outs[0]
+
+
+def _toolchain_dir() -> str:
+    """the installed compiler package, root's: a compiled program links its activation tables there"""
+    spec = importlib.util.find_spec("neuronxcc")
+    return os.path.realpath(list(spec.submodule_search_locations)[0])
+
+
+def _copy_program(src: str, dst: str, uid: int | None) -> None:
+    """The worker's compiled program copied, links resolved, to a directory it cannot reach. Run once every process of
+    the worker's uid is dead, so nothing changes between the check and the copy. Refused if any entry is not a
+    directory or regular file the worker owns, or a link to a regular file inside the program or the compiler's own
+    package: anything else would have this root process read a file of the kernel's choosing."""
+    roots = (os.path.realpath(src) + os.sep, _toolchain_dir() + os.sep)
+    for d, dirs, files in os.walk(src):
+        for name in dirs + files:
+            path = os.path.join(d, name)
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                target = os.path.realpath(path)
+                ok = target.startswith(roots) and os.path.isfile(target)
+            else:
+                ok = (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)) and (uid is None or st.st_uid == uid)
+            if not ok:
+                raise ValueError(f"the compiled program holds a link or file it may not: {os.path.relpath(path, src)}")
+    shutil.copytree(src, dst, symlinks=False, dirs_exist_ok=True)
+
+
+def run(req: dict, timeout: float = 3600.0) -> dict:
+    """The judge: builds every input and reference here and runs model code only in kernel_worker (simulate, then one
+    compile at the production shape), which never sees a reference, the production inputs or this request; then judges
+    its outputs and times its program on the chip."""
     task = req["task"]
     res: dict = {"stage": "load", "cases": []}
+    uid = _worker_uid()
+    res["isolation"] = "uid" if uid is not None else "process"
+    deadline = time.time() + timeout
+    wdir = _private_dir(uid)
     try:
-        kernel = _load_kernel(req["kernel_src"])
-    except BaseException as e:  # noqa: BLE001 - a model's code may raise anything
-        res["error"] = _short(e)
-        return res
-
-    res["stage"] = "simulate"
-    for case in req["cases"]:
-        args, ref = v2.build_case(task, case)
-        t0 = time.time()
-        entry = {"name": case["name"], "shape": case["dims"]}
-        try:
-            run_args = [a.copy() for a in args]
-            out = with_inplace(simulate(kernel)[LNC](*run_args), run_args, task.get("inplace"))
-            entry.update(judge(task, case, out, ref, args))
-        except BaseException as e:  # noqa: BLE001
-            entry["ok"] = False
-            entry["error"] = _short(e)
-        entry["sec"] = round(time.time() - t0, 3)
-        res["cases"].append(entry)
-        if not entry["ok"] and req.get("stop_on_fail", True):
-            break
-    res["correct"] = all(c["ok"] for c in res["cases"]) and len(res["cases"]) == len(req["cases"])
-
-    if req.get("compile", True) and not res["correct"]:
-        pass  # wrong on the simulator: R_FAIL whatever the chip says (scoring.score_v2), so no compile or chip time is spent
-    elif req.get("compile", True):
-        res["stage"] = "compile"
-        args = v2.placeholder_inputs(task)
-        ncc_driver._reconcile_backend_scheduling_opts = _backend_opts_with_program
-        prod = task.get("production")
-        pargs, pref = v2.build_case(task, prod) if prod else (None, None)
-        # one compile per grade: the production program is timed and judged under every input regime; the reduced shapes
-        # were judged by nki.simulate above (a lowering difference at a shape that is never timed cannot move the reward)
-        # the submit's checks (its request holds every hidden case); the run tool's request holds the visible case only
-        submit = len(req["cases"]) > 1
-        regimes = production_regime_checks(task) if prod and req.get("compiled_regimes", submit) else []
-        res.update(compile_and_emulate(getattr(kernel, "func", kernel), args, (kernel, pargs) if prod else None,
-                                       (lambda o: judge(task, prod, o, pref, pargs)) if prod else None,
-                                       src=req["kernel_src"], regimes=regimes, inplace=tuple(task.get("inplace") or ())))
+        built = [v2.build_case(task, case) for case in req["cases"]]
+        for i, (args, _) in enumerate(built):
+            for j, a in enumerate(args):
+                write_array(os.path.join(wdir, f"in_{i}_{j}"), a)
+        status = _run_worker({"mode": "simulate", "kernel_src": req["kernel_src"], "header": HEADER, "lnc": LNC,
+                              "inplace": list(task.get("inplace") or ()), "cases": len(built),
+                              "n_inputs": len(built[0][0]) if built else 0}, wdir, uid, deadline - time.time())
+        if status.get("load_error"):
+            res.update(stage="load", error=_text(status["load_error"]))
+            return res
+        res["stage"] = "simulate"
+        reported = status.get("cases") if isinstance(status.get("cases"), list) else []
+        for i, case in enumerate(req["cases"]):
+            entry = {"name": case["name"], "shape": case["dims"]}
+            got = reported[i] if i < len(reported) and isinstance(reported[i], dict) else None
+            if got is None:
+                entry.update(ok=False, error=_text(status.get("error") or "the kernel's process stopped before this case"))
+            elif got.get("ok") is not True:
+                entry.update(ok=False, error=_text(got.get("error")))
+            else:
+                try:
+                    args, ref = built[i]
+                    entry.update(judge(task, case, _worker_outputs(wdir, {**got, "_i": i}), ref, args))
+                except Exception as e:  # noqa: BLE001 - outputs a model's process wrote
+                    entry.update(ok=False, error=_short(e))
+            if got is not None and isinstance(got.get("sec"), (int, float)):
+                entry["sec"] = float(got["sec"])
+            res["cases"].append(entry)
+            if not entry["ok"] and req.get("stop_on_fail", True):
+                break
+        res["correct"] = all(c["ok"] for c in res["cases"]) and len(res["cases"]) == len(req["cases"])
+        if req.get("compile", True) and res["correct"]:
+            res["stage"] = "compile"
+            res.update(_compile_isolated(req, task, wdir, uid, deadline))
+    finally:
+        if uid is not None:
+            _kill_uid(uid)
+        shutil.rmtree(wdir, ignore_errors=True)
     res["stage"] = "done"
     return res
+
+
+def _compile_isolated(req: dict, task: dict, wdir: str, uid: int | None, deadline: float) -> dict:
+    """one compile at the production shape in the worker, then the program timed and judged here on the chip under
+    every input regime (the submit's checks; the run tool's request holds the visible case only)"""
+    t0 = time.time()
+    placeholders = v2.placeholder_inputs(task)
+    status = _run_worker({"mode": "compile", "kernel_src": req["kernel_src"], "header": HEADER, "lnc": LNC,
+                          "inputs": [[list(a.shape), str(a.dtype)] for a in placeholders],
+                          "program_opts": list(PROGRAM_OPTS)}, wdir, uid, deadline - time.time())
+    out: dict = {"compile_sec": round(time.time() - t0, 3), "compile_cache_hit": False}
+    if status.get("error") or status.get("load_error") or status.get("compile_error"):
+        out["compile_error"] = _text(status.get("error") or status.get("load_error") or status.get("compile_error"))
+    names = status.get("names")
+    if not (isinstance(names, list) and len(names) == len(placeholders) and all(
+            isinstance(n, str) and n.isidentifier() for n in names)):
+        return {**out, "compiled": False, "compile_error": out.get("compile_error") or "the kernel's parameters do not match its inputs"}
+    art = tempfile.mkdtemp(prefix="nkic_")
+    try:
+        if os.path.isdir(os.path.join(wdir, "art")):
+            _copy_program(os.path.join(wdir, "art"), art, uid)
+    except ValueError as e:
+        shutil.rmtree(art, ignore_errors=True)
+        return {**out, "compiled": False, "compile_error": _short(e)}
+
+    def stub(*_a):
+        """names the kernel's inputs for the chip (its parameters, as the worker read them)"""
+    stub.__signature__ = inspect.Signature([inspect.Parameter(n, inspect.Parameter.POSITIONAL_OR_KEYWORD) for n in names])
+    prod = task.get("production")
+    pargs, pref = v2.build_case(task, prod) if prod else (placeholders, None)
+    submit = len(req["cases"]) > 1
+    regimes = production_regime_checks(task) if prod and req.get("compiled_regimes", submit) else []
+    check = (lambda o: judge(task, prod, o, pref, pargs)) if prod else None
+    return emulate_compiled(art, stub, pargs, out, check, req["kernel_src"], regimes, tuple(task.get("inplace") or ()))
 
 
 def main() -> None:
