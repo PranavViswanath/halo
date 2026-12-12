@@ -24,15 +24,17 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
+import numpy as np
 from nki.compiler.frontend import TracerFrontend
 import nki.compiler.ncc_driver as ncc_driver
 from nki.framework.compiled import CompileKernel
 
 from trainium_rl.grader import compile_cache
-from trainium_rl.grader.kernel_worker import read_array, write_array
+from trainium_rl.grader.kernel_worker import MAX_OUTPUTS, recv_arrays, write_input
 from trainium_rl.emulator.chip_reward import chip_outputs, chip_time, find_bundle_faults
 from trainium_rl.tasks import v2
 
@@ -47,7 +49,8 @@ WORKER_UIDS = (200_000, 400_000)
 # a user namespace that maps only uids 0..65535 (RunPod's containers): above system and login accounts, below nobody
 WORKER_UIDS_LOW = (20_000, 60_000)
 WORKER_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernel_worker.py")
-MAX_OUTPUTS = 16
+THREAD_STACK_BYTES = 2**20  # the transport threads only copy bytes
+OUTPUT_SLACK_BYTES = 16 * 2**20  # beyond twice the inputs and references a case set holds: room for output dtypes
 WORKER_TMP = "/tmp"  # world-traversable and sticky: each worker's directory below it is its own uid's
 
 
@@ -280,18 +283,60 @@ def _kill_uid(uid: int) -> None:
         time.sleep(0.05)
 
 
-def _run_worker(plan: dict, wdir: str, uid: int | None, timeout: float) -> dict:
+def _run_worker(plan: dict, wdir: str, uid: int | None, timeout: float, feed: list | None = None,
+                outputs: dict | None = None, out_cap: int = 0) -> dict:
     """kernel_worker on ``plan`` in ``wdir``: as ``uid`` with an empty environment and ``timeout`` seconds; its status
-    (written by model-controlled code: every field is checked where it is read)"""
+    (written by model-controlled code: every field is checked where it is read). Simulating, ``feed`` (each case's
+    inputs) goes to its stdin and its output frames, at most ``out_cap`` bytes, come back into ``outputs`` through a
+    pipe: no array is a file, so the sandbox's file-size limit never binds a task's inputs or outputs."""
+    pipe = os.pipe() if feed is not None else None
+    if pipe:
+        plan = {**plan, "out_fd": pipe[1]}
     with open(os.path.join(wdir, "plan.json"), "w") as f:
         json.dump(plan, f)
     with open(WORKER_SOURCE) as f:
         source = f.read()
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": wdir, "TMPDIR": wdir, "LANG": "C.UTF-8"}
     who = {"user": uid, "group": uid, "extra_groups": []} if uid is not None else {}
+    fault: list[str] = []
     with open(os.path.join(wdir, "worker.log"), "w") as log:
+        # its own session: every process it starts is killed with it, also where no uid of its own separates it
         p = subprocess.Popen([sys.executable, "-I", "-c", source, "plan.json"], cwd=wdir, env=env,
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **who)
+                             stdin=subprocess.PIPE if pipe else subprocess.DEVNULL, stdout=log,
+                             stderr=subprocess.STDOUT, pass_fds=(pipe[1],) if pipe else (), start_new_session=True,
+                             **who)
+        threads = []
+        if pipe:
+            os.close(pipe[1])
+
+            def feed_inputs():
+                try:
+                    for args in feed:
+                        for a in args:
+                            write_input(p.stdin, a)
+                except OSError:
+                    pass  # the kernel's process stopped reading (a failed case ends its pass)
+                finally:
+                    try:
+                        p.stdin.close()
+                    except OSError:
+                        pass
+
+            def collect_outputs():
+                try:
+                    with os.fdopen(pipe[0], "rb") as r:
+                        recv_arrays(r, out_cap, len(feed), outputs)
+                except BaseException as e:  # noqa: BLE001 - the stream is the kernel's: any failure on it is the kernel's
+                    fault.append(_short(e))
+                    p.kill()
+
+            threads = [threading.Thread(target=feed_inputs, daemon=True), threading.Thread(target=collect_outputs, daemon=True)]
+            previous = threading.stack_size(THREAD_STACK_BYTES)  # the judge's address space is capped per task
+            try:
+                for t in threads:
+                    t.start()
+            finally:
+                threading.stack_size(previous)
         try:
             p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -301,6 +346,17 @@ def _run_worker(plan: dict, wdir: str, uid: int | None, timeout: float) -> dict:
         finally:
             if uid is not None:
                 _kill_uid(uid)
+            else:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            for t in threads:
+                t.join(timeout=30)
+            if any(t.is_alive() for t in threads):
+                fault.append("a process the kernel started kept its input or output channel open after its pass")
+    if fault:
+        return {"error": "the kernel's process wrote malformed or oversized outputs: " + fault[0]}
     try:
         with open(os.path.join(wdir, "status.json")) as f:
             status = json.load(f)
@@ -325,12 +381,15 @@ def _text(x) -> str:
     return str(x)[:MAX_MSG]
 
 
-def _worker_outputs(wdir: str, entry: dict):
-    """the outputs one simulated case left, as the kernel returned them (one array or a tuple)"""
+def _worker_outputs(outputs: dict, entry: dict):
+    """the outputs one simulated case sent, as the kernel returned them (one array or a tuple)"""
     n = entry.get("outputs")
     if not isinstance(n, int) or not 1 <= n <= MAX_OUTPUTS:
         raise ValueError(f"the kernel's process reported {n!r} outputs")
-    outs = [read_array(os.path.join(wdir, f"out_{entry['_i']}_{k}")) for k in range(n)]
+    missing = [k for k in range(n) if (entry["_i"], k) not in outputs]
+    if missing:
+        raise ValueError(f"the kernel's process sent no output {missing[0]} for this case")
+    outs = [outputs[(entry["_i"], k)] for k in range(n)]
     return tuple(outs) if entry.get("tuple") is True else outs[0]
 
 
@@ -372,12 +431,13 @@ def run(req: dict, timeout: float = 3600.0) -> dict:
     wdir = _private_dir(uid)
     try:
         built = [v2.build_case(task, case) for case in req["cases"]]
-        for i, (args, _) in enumerate(built):
-            for j, a in enumerate(args):
-                write_array(os.path.join(wdir, f"in_{i}_{j}"), a)
+        outputs: dict = {}
+        held = sum(np.asarray(a).nbytes for args, ref in built for a in [*args, *(ref if isinstance(ref, (tuple, list)) else [ref])])
         status = _run_worker({"mode": "simulate", "kernel_src": req["kernel_src"], "header": HEADER, "lnc": LNC,
-                              "inplace": list(task.get("inplace") or ()), "cases": len(built),
-                              "n_inputs": len(built[0][0]) if built else 0}, wdir, uid, deadline - time.time())
+                              "inplace": list(task.get("inplace") or ()),
+                              "case_inputs": [[[list(np.shape(a)), str(np.asarray(a).dtype)] for a in args] for args, _ in built]},
+                             wdir, uid, deadline - time.time(), feed=[args for args, _ in built], outputs=outputs,
+                             out_cap=2 * held + OUTPUT_SLACK_BYTES)
         if status.get("load_error"):
             res.update(stage="load", error=_text(status["load_error"]))
             return res
@@ -393,7 +453,7 @@ def run(req: dict, timeout: float = 3600.0) -> dict:
             else:
                 try:
                     args, ref = built[i]
-                    entry.update(judge(task, case, _worker_outputs(wdir, {**got, "_i": i}), ref, args))
+                    entry.update(judge(task, case, _worker_outputs(outputs, {**got, "_i": i}), ref, args))
                 except Exception as e:  # noqa: BLE001 - outputs a model's process wrote
                     entry.update(ok=False, error=_short(e))
             if got is not None and isinstance(got.get("sec"), (int, float)):
@@ -432,7 +492,7 @@ def _compile_isolated(req: dict, task: dict, wdir: str, uid: int | None, deadlin
     try:
         if os.path.isdir(os.path.join(wdir, "art")):
             _copy_program(os.path.join(wdir, "art"), art, uid)
-    except ValueError as e:
+    except (ValueError, OSError) as e:  # the program directory is the kernel's: one it made unreadable is its failure
         shutil.rmtree(art, ignore_errors=True)
         return {**out, "compiled": False, "compile_error": _short(e)}
 

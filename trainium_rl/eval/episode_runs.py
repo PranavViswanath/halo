@@ -104,6 +104,31 @@ def run_dir(root: Path, name: str) -> Path:
     return out
 
 
+# the grader's own failures: an exception in the judge, or a sandbox backend that failed. A judge that died without a
+# verdict ("grader crash") is reported but not counted: where model code shares the judge's uid it can cause one itself.
+GRADER_FAILURE_PREFIXES = ("grader harness", "grader error")
+
+
+def find_grader_failures(results_path: Path) -> tuple[list[str], list[str]]:
+    """(failures, crashes) in a part's results. Failures are the grader's own on a submission, on a run_kernel call
+    (info.grader_failures) or as an episode's error: an input with any was never fully judged and must not count as
+    finished. Crashes are listed for the report."""
+    failures, crashes = [], []
+    for group in json.loads(results_path.read_text()):
+        for sample in group.get("samples", []):
+            info = (sample.get("trajectory") or {}).get("info") or {}
+            reasons = [(info.get("grade") or {}).get("unscored") or "", *info.get("grader_failures", [])]
+            error = str(sample.get("error") or "")
+            if "SandboxInfraError" in error or "grader" in error.lower():
+                reasons.append(f"grader error: {error[:300]}")
+            for reason in reasons:
+                if reason.startswith(GRADER_FAILURE_PREFIXES):
+                    failures.append(f"{group.get('id')}: {reason[:300]}")
+                elif reason.startswith("grader crash"):
+                    crashes.append(f"{group.get('id')}: {reason[:300]}")
+    return failures, crashes
+
+
 def run_part(row: str, out: Path, part: str, num_samples: int, env_kwargs: str, base_url: str, model: str,
              extra_args: list[str], extra_env: dict, workspace: str, grade_slots: int, grade_mem: float,
              echo: bool = True) -> dict:
@@ -141,10 +166,18 @@ def run_part(row: str, out: Path, part: str, num_samples: int, env_kwargs: str, 
             returncode = p.wait()
     finally:
         os.unlink(rows.name)
-    if returncode == 0:
+    failures, crashes = find_grader_failures(out / f"{part}.json.tmp") if returncode == 0 else ([], [])
+    if returncode == 0 and not failures:
         os.replace(out / f"{part}.json.tmp", out / f"{part}.json")
-    return {"part": part, "returncode": returncode, "warm_s": round(warm_s), "eval_s": round(time.time() - t0),
-            "sandbox": env["HALO_SANDBOX_BACKEND"], "tail": "".join(tail)[-3000:]}
+    elif failures:
+        # the grader failed on some of this input's grades: kept apart under this attempt's own name, so the run reports
+        # it, a rerun redoes it and no attempt's episodes are lost
+        os.replace(out / f"{part}.json.tmp", out / f"{part}.json.grader_failure.{int(time.time())}")
+        tail.append(f"GRADER FAILURE on {len(failures)} grades; first: {failures[0]}\n")
+    return {"part": part, "returncode": returncode if not failures else -2, "grader_failures": len(failures),
+            "grader_crashes": len(crashes),
+            "warm_s": round(warm_s), "eval_s": round(time.time() - t0), "sandbox": env["HALO_SANDBOX_BACKEND"],
+            "tail": "".join(tail)[-3000:]}
 
 
 def teacher_args(max_tokens: int, max_turns: int) -> list[str]:

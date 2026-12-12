@@ -4,13 +4,19 @@ a secret or leaves a process behind fails and its attempt is reported; a tampere
 grade; a compiled program holding a link is refused."""
 
 import glob
+import io
+import json
 import os
 import re
 import stat
+import subprocess
+import sys
 import time
 
+import numpy as np
 import pytest
 
+from trainium_rl.grader import kernel_worker as KW
 from trainium_rl.grader import run_kernel as RK
 from trainium_rl.tasks import v2
 
@@ -143,3 +149,80 @@ def test_worker_uids_follow_the_namespace_map():
         RK.resolve_worker_uids([(0, 1000, 1000)], [(0, 1000, 1000)])
     with pytest.raises(RuntimeError, match="maps neither"):  # uids mapped, gids not: setgid would fail
         RK.resolve_worker_uids(runpod, [(0, 1000, 1000)])
+
+
+OVER_THE_FILE_LIMIT = '''
+import json, resource, sys
+import numpy as np
+resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 2**20, 64 * 2**20))  # the local sandbox's cap on any file a program writes
+from trainium_rl.grader import run_kernel as RK
+from trainium_rl.tasks import v2
+task = json.loads(sys.argv[1])
+big = np.random.default_rng(0).standard_normal((128, 160 * 1024), dtype=np.float32)  # 80 MiB: over the cap
+v2.build_case = lambda t, c: ([big], big.copy())
+res = RK.run({"kernel_src": "def kernel(x):\\n    return x\\n", "task": task, "cases": task["cases"][:1],
+              "compile": False, "stop_on_fail": True})
+print(json.dumps({"correct": res.get("correct"), "cases": res.get("cases")}))
+'''
+
+
+def test_inputs_and_outputs_larger_than_the_sandbox_file_limit_reach_the_kernel_and_come_back(task):
+    r = subprocess.run([sys.executable, "-c", OVER_THE_FILE_LIMIT, json.dumps(task)], capture_output=True, text=True,
+                       timeout=900)
+    assert r.returncode == 0, r.stderr[-2000:]
+    res = json.loads(r.stdout.strip().splitlines()[-1])
+    assert res["correct"] is True, res
+
+
+@pytest.mark.parametrize("frames, why", [
+    (b"".join(b'{"case": 0, "k": %d, "dtype": "float32", "shape": [0]}\n' % k for k in range(17)), "more than"),  # free frames
+    (b'{"case": 0, "k": 0, "dtype": "float32", "shape": [1]}\n' + b"\0" * 4 +
+     b'{"case": 0, "k": 0, "dtype": "float32", "shape": [1]}\n' + b"\0" * 4, "twice"),   # a duplicate
+    (b'{"case": 5, "k": 0, "dtype": "float32", "shape": [1]}\n', "malformed"),           # a case that does not exist
+    (b'{"case": true, "k": 0, "dtype": "float32", "shape": [1]}\n', "malformed"),        # a bool posing as a case
+    (b'[1]\n', "not an object"),
+    (b'{"case": 0, "k": 0, "dtype": "float32", "shape": [1180591620717411303424]}\n', "malformed"),  # 2^70
+    (b'{"case": 0, "k": 0, "dtype": "object", "shape": [1]}\n', "malformed"),
+])
+def test_a_hostile_output_stream_is_refused_with_a_bounded_read(frames, why):
+    got: dict = {}
+    with pytest.raises(ValueError, match=why):
+        KW.recv_arrays(io.BytesIO(frames), cap=1024, cases=1, into=got)
+
+
+HOSTILE_FRAME = '''
+import json, os
+def kernel(x):
+    fd = json.load(open("plan.json"))["out_fd"]
+    os.write(fd, b"[1]\\n")
+    return x
+'''
+
+
+def test_a_kernel_writing_a_hostile_frame_fails_as_the_kernel_and_fast(task):
+    t0 = time.time()
+    res = RK.run({"kernel_src": HOSTILE_FRAME, "task": task, "cases": task["cases"][:1], "compile": False,
+                  "stop_on_fail": True})
+    assert res["correct"] is False and "malformed or oversized outputs" in res["cases"][0]["error"], res
+    assert time.time() - t0 < 120
+
+
+FORK_HOLDS_PIPE = '''
+import os, time
+if os.fork() == 0:
+    time.sleep(600)
+    os._exit(0)
+def kernel(x):
+    return x
+'''
+
+
+def test_without_a_uid_of_its_own_a_child_the_kernel_forks_cannot_hold_the_channels(task, monkeypatch):
+    monkeypatch.setattr(RK, "_worker_uid", lambda: None)  # the bubblewrap jail's path: judge and worker share a uid
+    x = np.arange(128 * 64, dtype=np.float32).reshape(128, 64)
+    monkeypatch.setattr(v2, "build_case", lambda t, c: ([x], x.astype(np.float64)))  # the kernel's answer is its input
+    t0 = time.time()
+    res = RK.run({"kernel_src": FORK_HOLDS_PIPE, "task": task, "cases": task["cases"][:1], "compile": False,
+                  "stop_on_fail": True})
+    assert time.time() - t0 < 60, "the judge waited on a process the kernel left holding its output channel"
+    assert res["isolation"] == "process" and res["correct"] is True, res  # the child died with the kernel's session

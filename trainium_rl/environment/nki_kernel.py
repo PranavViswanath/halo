@@ -250,7 +250,14 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
     def _run(self, kernel: str) -> str:
         trajectory = self.active_trajectory()
         trajectory.info["_runs"] = trajectory.info.get("_runs", 0) + 1
-        return format_feedback(grade(self._task(), kernel, mode="run")) + self._budget_note()
+        try:
+            result = grade(self._task(), kernel, mode="run")
+        except Exception as e:  # noqa: BLE001 - the grader's infrastructure failed, not the kernel: recorded for the run
+            logger.exception("grader failed on task %s (run)", self._task()["id"])
+            result = {"correct": False, "unscored": f"grader error: {type(e).__name__}: {e}"[:300]}
+        if result.get("unscored", "").startswith("grader "):
+            trajectory.info.setdefault("grader_failures", []).append(result["unscored"][:300])
+        return format_feedback(result) + self._budget_note()
 
     def _submit(self, kernel: str) -> str:
         trajectory = self.active_trajectory()
