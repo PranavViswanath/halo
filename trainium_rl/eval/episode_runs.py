@@ -119,7 +119,11 @@ def find_grader_failures(results_path: Path) -> tuple[list[str], list[str]]:
             info = (sample.get("trajectory") or {}).get("info") or {}
             reasons = [(info.get("grade") or {}).get("unscored") or "", *info.get("grader_failures", [])]
             error = str(sample.get("error") or "")
-            if "SandboxInfraError" in error or "grader" in error.lower():
+            # an unscored episode's error is its unscored reason, classified by the same prefixes; an episode the grader's
+            # exception ended (no reason of the grader's own form) carries the exception's name
+            if error.startswith("grader "):
+                reasons.append(error)
+            elif error.startswith("SandboxInfraError") or "SandboxInfraError:" in error[:200]:
                 reasons.append(f"grader error: {error[:300]}")
             for reason in reasons:
                 if reason.startswith(GRADER_FAILURE_PREFIXES):

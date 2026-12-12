@@ -35,3 +35,12 @@ def test_an_emulator_alarm_a_timeout_or_a_scored_episode_is_not_a_grader_failure
     path = _results(tmp_path, [None, "emulator alarm: no law: func.not_modeled: c1 desc.op",
                                "grader timeout: kernel run exceeded 240 s", "grader crash: no result"])
     assert find_grader_failures(path) == ([], ["c2-task: grader crash: no result"])
+
+
+def test_an_unscored_episodes_error_field_is_classified_by_its_reason_not_by_a_word_in_it(tmp_path):
+    path = tmp_path / "part.json.tmp"
+    path.write_text(json.dumps([{"id": "c2-task", "samples": [
+        {"error": "grader crash: no result", "trajectory": {"info": {"grade": {"unscored": "grader crash: no result"}}}},
+        {"error": "grader timeout: kernel run exceeded 900 s"},
+        {"error": "emulator alarm: no law: ... /grader/x.py"}]}]))
+    assert find_grader_failures(path) == ([], ["c2-task: grader crash: no result", "c2-task: grader crash: no result"])
