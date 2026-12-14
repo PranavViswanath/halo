@@ -54,6 +54,8 @@ checks the toolchain without a model). Training ran on Modal: SFT on 1 B200
 Model: https://huggingface.co/PranavViswanath/gpt-oss-20b-trainium2-nki. SFT data:
 https://huggingface.co/datasets/PranavViswanath/trainium2-nki-kernel-sft.
 
+Writeup: https://huggingface.co/spaces/PranavViswanath/trainium2-kernels
+
 ## What it builds on
 
 Halo; gpt-oss-20b; AWS's NKI documentation and NKI Library kernels (timed as the expert reference only); Kimi K3.1 Pro
