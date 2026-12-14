@@ -117,7 +117,7 @@ finetune:
   generated_with: ["openrouter: moonshotai/kimi-k3.1-pro", "modal: openai/gpt-oss-20b"]    # models that generated the data, each as "<service>: <model>"
   eval_command: "bash trainium_rl/eval/run_eval.sh <base_url> <served model name> <output dir> <seed>"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: "trainium_rl/data/eval"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: "https://x.com/pranavxviswa/status/2132382210233679895"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
+  post: "https://x.com/pranavxviswa/status/2132382922766180730"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
 # ------------------------------------------------------------------------------------------------------------
