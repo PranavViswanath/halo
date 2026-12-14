@@ -35,12 +35,13 @@ from nki.framework.compiled import CompileKernel
 
 from trainium_rl.grader import compile_cache
 from trainium_rl.grader.kernel_worker import MAX_OUTPUTS, recv_arrays, write_input
-from trainium_rl.emulator.chip_reward import chip_outputs, chip_time, find_bundle_faults
+from trainium_rl.emulator.chip_reward import SIMD_PIN_ENV, chip_outputs, chip_time, find_bundle_faults, verify_numpy_dispatch
 from trainium_rl.tasks import v2
 
 # Trainium2 serves a rank on one logical core of two physical NeuronCores (LNC=2): the kernel runs as a launch grid of
 # two programs (nl.program_id(0) in {0, 1}) in correctness and in timing.
 LNC = 2
+NO_STATUS = "the kernel's process ended without a status"  # the worker died before writing its status (signal, native crash)
 HEADER = "import numpy as np\nimport nki\nimport nki.isa as nisa\nimport nki.language as nl\n"
 MAX_MSG = 1500
 # Model code runs only in kernel_worker, as a uid of its own per grade when the grader is root (no jail confines it):
@@ -283,6 +284,18 @@ def _kill_uid(uid: int) -> None:
         time.sleep(0.05)
 
 
+# one math thread in the kernel's process, as in the judge: a host-sized OpenBLAS pool busy-spins one thread per visible
+# core, which burns the sandbox's per-process CPU limit (a correct starting kernel was SIGKILLed at 1,531 CPU-s in 91 s
+# of wall on a 20-core host) and makes BLAS results depend on the host's core count
+WORKER_THREAD_ENV = {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+
+
+def worker_env(wdir: str) -> dict[str, str]:
+    """the kernel worker's whole environment: nothing of the judge's but the path, the SIMD pins and one math thread"""
+    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": wdir, "TMPDIR": wdir, "LANG": "C.UTF-8",
+            **SIMD_PIN_ENV, **WORKER_THREAD_ENV}
+
+
 def _run_worker(plan: dict, wdir: str, uid: int | None, timeout: float, feed: list | None = None,
                 outputs: dict | None = None, out_cap: int = 0) -> dict:
     """kernel_worker on ``plan`` in ``wdir``: as ``uid`` with an empty environment and ``timeout`` seconds; its status
@@ -296,7 +309,7 @@ def _run_worker(plan: dict, wdir: str, uid: int | None, timeout: float, feed: li
         json.dump(plan, f)
     with open(WORKER_SOURCE) as f:
         source = f.read()
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": wdir, "TMPDIR": wdir, "LANG": "C.UTF-8"}
+    env = worker_env(wdir)
     who = {"user": uid, "group": uid, "extra_groups": []} if uid is not None else {}
     fault: list[str] = []
     with open(os.path.join(wdir, "worker.log"), "w") as log:
@@ -363,9 +376,37 @@ def _run_worker(plan: dict, wdir: str, uid: int | None, timeout: float, feed: li
     except (OSError, ValueError):
         status = None
     if not isinstance(status, dict):
-        with open(os.path.join(wdir, "worker.log"), errors="replace") as f:
-            return {"error": "the kernel's process ended without a status: " + f.read()[-MAX_MSG:]}
+        try:
+            with open(os.path.join(wdir, "worker.log"), errors="replace") as f:
+                log = f.read()[-MAX_MSG:]
+        except OSError as e:  # the kernel's directory is its own: a log it replaced or removed is its doing
+            log = f"(worker log unreadable: {type(e).__name__})"
+        return {"error": f"{NO_STATUS} (exit {p.returncode}): " + log}
     return status
+
+
+def _run_worker_retried(plan: dict, wdir: str, uid: int | None, deadline: float, feed: list | None = None,
+                        outputs: dict | None = None, out_cap: int = 0) -> dict:
+    """_run_worker, run again once with a fresh process when the first ended with no status at all (killed by a signal
+    or crashed in native code before writing one): a death the kernel causes repeats and stays its failure, a one-off
+    death of the process is not graded as the kernel's. The retry's status carries the first death as ``worker_retry``."""
+    status = _run_worker(plan, wdir, uid, deadline - time.time(), feed, outputs, out_cap)
+    if not str(status.get("error", "")).startswith(NO_STATUS) or deadline - time.time() <= 0:
+        return status
+    first = str(status["error"])[:MAX_MSG]
+    if uid is not None:
+        _kill_uid(uid)
+    if outputs is not None:
+        outputs.clear()
+    for name in ("status.json", "worker.log"):
+        try:
+            os.remove(os.path.join(wdir, name))
+        except FileNotFoundError:
+            pass
+        except OSError:  # a directory or anything else the kernel put there: its doing, so its failure, no retry
+            return status
+    status = _run_worker(plan, wdir, uid, deadline - time.time(), feed, outputs, out_cap)
+    return {**status, "worker_retry": first} if isinstance(status, dict) else status
 
 
 def _private_dir(uid: int | None) -> str:
@@ -433,11 +474,13 @@ def run(req: dict, timeout: float = 3600.0) -> dict:
         built = [v2.build_case(task, case) for case in req["cases"]]
         outputs: dict = {}
         held = sum(np.asarray(a).nbytes for args, ref in built for a in [*args, *(ref if isinstance(ref, (tuple, list)) else [ref])])
-        status = _run_worker({"mode": "simulate", "kernel_src": req["kernel_src"], "header": HEADER, "lnc": LNC,
-                              "inplace": list(task.get("inplace") or ()),
-                              "case_inputs": [[[list(np.shape(a)), str(np.asarray(a).dtype)] for a in args] for args, _ in built]},
-                             wdir, uid, deadline - time.time(), feed=[args for args, _ in built], outputs=outputs,
-                             out_cap=2 * held + OUTPUT_SLACK_BYTES)
+        status = _run_worker_retried({"mode": "simulate", "kernel_src": req["kernel_src"], "header": HEADER, "lnc": LNC,
+                                      "inplace": list(task.get("inplace") or ()),
+                                      "case_inputs": [[[list(np.shape(a)), str(np.asarray(a).dtype)] for a in args] for args, _ in built]},
+                                     wdir, uid, deadline, feed=[args for args, _ in built], outputs=outputs,
+                                     out_cap=2 * held + OUTPUT_SLACK_BYTES)
+        if status.get("worker_retry"):
+            res["worker_retry"] = _text(status["worker_retry"])
         if status.get("load_error"):
             res.update(stage="load", error=_text(status["load_error"]))
             return res
@@ -478,9 +521,9 @@ def _compile_isolated(req: dict, task: dict, wdir: str, uid: int | None, deadlin
     every input regime (the submit's checks; the run tool's request holds the visible case only)"""
     t0 = time.time()
     placeholders = v2.placeholder_inputs(task)
-    status = _run_worker({"mode": "compile", "kernel_src": req["kernel_src"], "header": HEADER, "lnc": LNC,
-                          "inputs": [[list(a.shape), str(a.dtype)] for a in placeholders],
-                          "program_opts": list(PROGRAM_OPTS)}, wdir, uid, deadline - time.time())
+    status = _run_worker_retried({"mode": "compile", "kernel_src": req["kernel_src"], "header": HEADER, "lnc": LNC,
+                                  "inputs": [[list(a.shape), str(a.dtype)] for a in placeholders],
+                                  "program_opts": list(PROGRAM_OPTS)}, wdir, uid, deadline)
     out: dict = {"compile_sec": round(time.time() - t0, 3), "compile_cache_hit": False}
     if status.get("error") or status.get("load_error") or status.get("compile_error"):
         out["compile_error"] = _text(status.get("error") or status.get("load_error") or status.get("compile_error"))
@@ -510,6 +553,7 @@ def _compile_isolated(req: dict, task: dict, wdir: str, uid: int | None, deadlin
 def main() -> None:
     request = json.loads(sys.stdin.read())
     try:
+        verify_numpy_dispatch()  # here, not in the chip's own catch: a host off the pins is the harness's failure
         result = run(request)
     except BaseException:  # noqa: BLE001 - the harness itself failed: report, never hang
         result = {"stage": "harness", "error": traceback.format_exc()[-MAX_MSG:]}

@@ -61,8 +61,10 @@ def plan_parts(rows: list[str], num_samples: int, heavy_chunk: int, host_mem_gb:
     for r in sorted(rows, key=rank):
         t = json.loads(json.loads(r)["answer"])
         k = heavy_chunk if grade_mem_gb(t) > host_mem_gb / 4 else num_samples
+        tag = t.get("variant") or t.get("start_kind")  # a directed row's lever, a stronger start's kind: one part each
+        name = f"{t['id']}__{tag}" if tag else t["id"]
         for c, start in enumerate(range(0, num_samples, k)):
-            out.append((r if r.endswith("\n") else r + "\n", f"{t['id']}__c{c}", min(k, num_samples - start)))
+            out.append((r if r.endswith("\n") else r + "\n", f"{name}__c{c}", min(k, num_samples - start)))
     return out
 
 

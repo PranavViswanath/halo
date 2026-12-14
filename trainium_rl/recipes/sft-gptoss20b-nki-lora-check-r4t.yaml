@@ -1,0 +1,59 @@
+# Forward-only check: base's loss on SFT_4's transplant rows, same kernels with synthesized analyses (lr 0, 3 steps).
+# gpt-oss-20b LoRA SFT on graded NKI kernel-writing trajectories (expert iteration), one B200.
+# Rows: trainium_rl/data/sft_rows.py (one row per tool-call turn; loss on that turn's analysis + call only).
+# Launch: python scripts/training/sft.py trainium_rl/recipes/sft-gptoss20b-nki-lora.yaml --output_dir=<dir>
+# (trainium_rl/modal/app.py::sft runs it on Modal).
+
+# --- Model: the BF16 mirror, live frozen sinks (the policy vLLM serves), harmony template as served ---
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+attn_implementation: flash_attention_4   # the sink-carrying kernel on Blackwell
+reset_sinks: false
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+moe_balancing: none                      # the router stays frozen under LoRA
+expert_parallel_size: 1
+
+# --- LoRA: attention + grouped expert LoRA, merged into each save so vLLM serves it directly ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_up_proj
+- down_proj
+merge_expert_lora_on_save: true
+
+# --- Data: one row per tool-call turn, loss on that turn alone ---
+dataset:
+- /mnt/trl/data/sft_r4_transplant/train.jsonl
+test_size: 0.03
+conversation_field: prompt
+tools_field: tools
+train_on_completions_only: true
+train_on_last_assistant_only: true
+assistant_message_template: <|start|>assistant
+max_length: 65536                        # longer rows are dropped, never truncated (RL samples at most 64k per episode)
+packing: false
+
+# --- Schedule ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+gradient_checkpointing: true
+num_train_epochs: 1.0
+max_steps: 3
+learning_rate: 0.0
+lr_scheduler_type: cosine
+warmup_steps: 0
+seed: 1234
+
+# --- Output ---
+save_strategy: "no"
+save_only_model: true
+save_total_limit: 5         # ~49 GB merged each; the volume holds ~410 GB
+eval_strategy: epoch
+logging_steps: 5
+logging_first_step: true

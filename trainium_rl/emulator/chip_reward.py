@@ -26,6 +26,12 @@ import numpy as np
 BUNDLE = os.environ.get("HALO_CHIP_BUNDLE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "chipbundle")
 PWP_SERVER = os.path.join(BUNDLE, "tests", "diff", "pwp", "bin", "pwp_server")
 NUMBA_PIN = "0.64.0"  # the fast chip engine's numba (eval/run_eval.sh installs it)
+# numpy's AVX-512 kernels (exp / log / power) and OpenBLAS's AVX-512 dot / matmul round differently in the last bit from
+# the AVX2 ones, so a kernel's time depended on the host. numpy 2.4 dispatches on grouped targets, and only those names can
+# be disabled; OpenBLAS picks its kernels by CPU outside numpy. Under both pins an AVX-512 host computes every op the chip
+# uses bit for bit as an AMD AVX2 host does, and an AVX2 host is unchanged. Set before numpy loads, in every grading process.
+NUMPY_PIN = "2.4."  # the numpy whose dispatch targets SIMD_PIN_ENV names (the grading image's)
+SIMD_PIN_ENV = {"NPY_DISABLE_CPU_FEATURES": "X86_V4 AVX512_ICL AVX512_SPR", "OPENBLAS_CORETYPE": "Haswell"}
 PHASES = 8  # throttle.phase: the PE throttle grid is free-running, so the reward is the mean over 8 evenly spaced phases
 UB_KEYS = {"RACE": "race", "UNINIT_READ": "uninitialized_read", "OOB": "out_of_bounds", "HANG": "race",
            "PSUM_ACCUMULATE_UNINIT": "uninitialized_read"}
@@ -84,7 +90,24 @@ def _pwp_tables() -> str | None:
     return p if os.path.isdir(p) else None
 
 
+def verify_numpy_dispatch() -> None:
+    """raises where numpy or OpenBLAS can dispatch an AVX-512 kernel: the chip's numerics (and so a kernel's time) would
+    depend on the host"""
+    if not np.__version__.startswith(NUMPY_PIN):
+        raise RuntimeError(f"numpy {np.__version__}: the SIMD pins were verified on numpy {NUMPY_PIN} (its dispatch target "
+                           f"names); install numpy=={NUMPY_PIN}.* in the grading image")
+    feats = np._core._multiarray_umath.__cpu_features__
+    if not (feats.get("AVX2") and feats.get("FMA3")):
+        raise RuntimeError("this host has no AVX2 + FMA3: the chip's numerics were verified only on x86-64-v3 hosts")
+    live = sorted(k for k in SIMD_PIN_ENV["NPY_DISABLE_CPU_FEATURES"].split() if feats.get(k))
+    blas = os.environ.get("OPENBLAS_CORETYPE")
+    if live or blas != SIMD_PIN_ENV["OPENBLAS_CORETYPE"]:
+        raise RuntimeError(f"numpy dispatch targets {live} live, OPENBLAS_CORETYPE={blas!r}: the chip's results would depend on "
+                           f"the host CPU. Set {SIMD_PIN_ENV} before numpy loads in the grading process")
+
+
 def _chip():
+    verify_numpy_dispatch()
     faults = find_bundle_faults()
     if faults:
         raise RuntimeError(f"the chip bundle differs from its MANIFEST ({'; '.join(faults[:5])}): rebuild it with tools/bundle_chip.py")
@@ -213,7 +236,7 @@ def chip_time(art_dir: str, fn, args, check=None, raw=False) -> dict:
         r0 = res["refused"][0]
         status = r0.get("id", "")
         info["refused"] = res["refused"][:20]
-        if status.startswith("func.") and any(k in status for k in ("HANG", "hang", "STEP_LIMIT")):
+        if status in ("func.hang", "func.step_limit"):   # the engine's run status: a deadlock or a runaway loop is the kernel's
             return {"undefined": {"race": f"hang: {r0.get('reason', '')[:200]}"}, "chip": info}
         if status == "func.OOB" or "OOB" in str(r0.get("reason", ""))[:40]:
             return {"undefined": {"out_of_bounds": str(r0.get("reason", ""))[:200]}, "chip": info}

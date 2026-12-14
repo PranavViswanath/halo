@@ -1,1 +1,1 @@
-{"threshold": 0.2031, "source": "max GpSimd share over 414 baseline/expert kernels at chip e48131df5f42d302: b1-gptoss_tp8_B8_S4096 template"}
+{"threshold": 0.2031, "source": "max GpSimd share over 388 baseline/expert kernels at chip 812ab21d0e0f62945682bc9d203bfe0cb35f76367d15cf295cebed206f74e8e4: b1-gptoss_tp8_B8_S4096 template"}

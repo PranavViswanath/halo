@@ -6,6 +6,8 @@
 # Neuron pip repository, numba 0.64.0 (the fast chip engine's) from PyPI, checks it with the selftest, then scores the
 # model on the held-out tasks through the training environment's own grader.
 set -euo pipefail
+# the chip's numerics on the same SIMD paths on every host (trainium_rl/emulator/chip_reward.py SIMD_PIN_ENV)
+export NPY_DISABLE_CPU_FEATURES="X86_V4 AVX512_ICL AVX512_SPR" OPENBLAS_CORETYPE=Haswell
 # the compiler's backend binary links libarchive (not in the Halo image): Ubuntu's own package
 ldconfig -p | grep -q 'libarchive.so.13' || { apt-get update -qq && apt-get install -y -qq libarchive13 >/dev/null; }
 pip install --quiet --root-user-action=ignore --extra-index-url https://pip.repos.neuron.amazonaws.com \
@@ -23,4 +25,5 @@ base_url=$1 model=$2 out=$3 seed=${4:-0}
 mkdir -p "$out"
 python -m trainium_rl.eval.eval_nki --env_type nki_kernel --dataset "${NKI_EVAL_DATASET:-trainium_rl/data/eval}" \
   --split eval --base_url "$base_url" --model "$model" --num_examples 0 --num_samples 3 \
+  --training_config trainium_rl/recipes/grpo-gptoss20b-nki-lora.yaml --env_kwargs '{"train_reward": "physical"}' \
   --output_path "$out/eval_seed$seed.json" --save_trajectories "$out/trajectories_seed$seed.jsonl"

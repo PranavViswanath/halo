@@ -34,7 +34,7 @@ tools_field: tools
 train_on_completions_only: true
 train_on_last_assistant_only: true
 assistant_message_template: <|start|>assistant
-max_length: 24576                        # longer rows are dropped, never truncated
+max_length: 65536                        # longer rows are dropped, never truncated (RL samples at most 64k per episode)
 packing: false
 
 # --- Schedule ---

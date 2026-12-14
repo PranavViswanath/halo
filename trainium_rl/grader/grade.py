@@ -24,7 +24,7 @@ from halo.env import env_int, env_str
 from halo.environments.sandbox.factory import build_sandbox, warn_if_unisolated
 from halo.environments.sandbox.results import SandboxInfraError
 from halo.hardware import available_cpu_count
-from trainium_rl.emulator.chip_reward import bundle_chip_hash
+from trainium_rl.emulator.chip_reward import SIMD_PIN_ENV, bundle_chip_hash
 from trainium_rl.grader.grade_memory import grade_mem_gb
 from trainium_rl.grader.scoring import (  # noqa: F401 - R_FAIL, score_v2: the environment's and tests' import path
     R_FAIL,
@@ -69,6 +69,8 @@ LAUNCHER = (
     "import ctypes, os, shutil, tempfile\nos.environ['NEURON_LOGICAL_NC_CONFIG'] = '2'\nos.environ['NEURON_PLATFORM_TARGET_OVERRIDE'] = 'trn2'\n"
     # glibc reads MALLOC_ARENA_MAX at process start only: this process sets its own arena cap (M_ARENA_MAX = -8)
     "ctypes.CDLL('libc.so.6').mallopt(-8, 2)\n"
+    # the sandbox passes only a minimal environment: the chip's SIMD pins are set here, before numpy loads
+    f"os.environ.update({SIMD_PIN_ENV!r})\n"
     f"os.environ['HALO_CHIP_BUNDLE'] = {CHIP_BUNDLE!r}\n"
     f"os.environ.update({GRADE_ENV!r})\n"
     f"if os.path.isdir({NUMBA_SEED!r}):\n"

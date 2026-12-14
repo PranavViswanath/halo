@@ -8,11 +8,12 @@ import pytest
 from datasets import load_from_disk
 
 from trainium_rl.emulator.chip_reward import bundle_chip_hash
+from trainium_rl.tasks import v2
 from trainium_rl.tasks.rows_v2 import PRECOMPUTE, build_rows_v2
 
 pytestmark = pytest.mark.cpu
 DATA = Path(__file__).resolve().parents[1] / "data"
-HELD_OUT = {"b3"}  # build_rl_dataset's default: probed, never trained
+HELD_OUT = {"b3"}  # trainium_rl.tasks.v2 EVAL_ONLY: evaluated only, never trained, probed or searched
 
 
 def _committed(split):
@@ -40,14 +41,19 @@ def test_the_committed_splits_are_what_the_code_builds_today():
         assert not stale, f"{split}: rows differ from the code (rebuild with trainium_rl.tasks.dataset): {stale[:5]}"
 
 
-def test_the_rl_dataset_trains_on_train_only_and_probes_dev_plus_the_held_out_family():
+def test_the_rl_dataset_trains_on_train_only_and_probes_dev_only():
     ds = load_from_disk(str(DATA / "rl"))
-    train = {r["task_id"] for r in _committed("train")}
-    dev = {r["task_id"] for r in _committed("dev")}
-    held = {r["task_id"] for r in _committed("train") if r["family"] in HELD_OUT}
-    assert set(ds["train"]["task_id"]) == train - held
-    assert set(ds["test"]["task_id"]) == dev | held
-    assert not {r["family"] for r in ds["train"]} & HELD_OUT
+    assert set(ds["train"]["task_id"]) == {r["task_id"] for r in _committed("train")}
+    assert set(ds["test"]["task_id"]) == {r["task_id"] for r in _committed("dev")}
+
+
+def test_the_held_out_family_is_in_the_eval_split_only():
+    """no train or dev row (so no SFT data, RL task, probe or teacher search) carries a held-out family's task"""
+    assert HELD_OUT <= v2.EVAL_ONLY
+    for split in ("train", "dev"):
+        assert not {r["family"] for r in _committed(split)} & HELD_OUT, split
+    held = {t["id"] for t in v2.all_tasks() if t["family"] in HELD_OUT}
+    assert held and held <= {r["task_id"] for r in _committed("eval")}
 
 
 def test_no_train_task_does_the_same_work_as_a_dev_or_eval_task():

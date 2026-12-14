@@ -348,7 +348,9 @@ PRODUCTION = {
            (("llama3_70b_tp16", 4, 128, 8192), ("gptoss_tp8", 8, 64, 3072), ("qwen3_32b_tp16", 4, 128, 5120))
            for S in (2048,)],
 }
-EVAL_ONLY: set = set()  # every family trains and holds out (participant 8 Dec: f7 needs training shapes)
+# the held-out family (participant 12 Dec): b3 (MLA decode) is in no train or dev row, no SFT data, no RL task and no
+# teacher search; it is evaluated only, so its score measures generalization to an unseen operation
+EVAL_ONLY: set = {"b3"}
 N_BUCKETS = 100
 SPLIT_BUCKETS = {"dev": range(0, 10), "eval": range(10, 30), "train": range(30, 100)}
 TOL = 3e-2  # max |out - ref| / max |ref|: catches a localized error
@@ -1546,8 +1548,8 @@ def _work_groups(ts: list[dict]) -> list[list[dict]]:
 def all_tasks() -> list[dict]:
     """every production shape as a task, split by hash; shapes doing the same work share one split, the most held-out
     of theirs (eval, then dev), so no train task repeats held-out work; every family holds out at least one shape
-    (eval) and trains on at least one, a family left without one giving its highest-bucket group to eval / its
-    lowest-bucket group to train (deterministic)."""
+    (eval) and trains on at least one (EVAL_ONLY families: none), a family left without one giving its highest-bucket
+    group to eval / its lowest-bucket group to train (deterministic)."""
     out = [build_task(fam, lab, dims) for fam, rows in PRODUCTION.items() for lab, dims in rows]
     order = {"eval": 0, "dev": 1, "train": 2}
     for fam in PRODUCTION:
@@ -1563,7 +1565,7 @@ def all_tasks() -> list[dict]:
             if not any(t["split"] == "eval" for t in ts):
                 for t in by_bucket[-1]:
                     t["split"] = "eval"
-            if not any(t["split"] == "train" for t in ts):
+            if fam not in EVAL_ONLY and not any(t["split"] == "train" for t in ts):   # a held-out family trains on none
                 for t in by_bucket[0]:
                     t["split"] = "train"
     return out

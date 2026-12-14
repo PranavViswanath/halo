@@ -61,7 +61,7 @@ NREG = 64                        # api-nki-isa-misc.md:1100
 ENGINES = ('SP', 'Activation', 'PE', 'DVE', 'Pool')
 WAIT_GE = 0x05                   # LEDGER 2e: sem-ge-imm
 UPD_INC = 0x13                   # LEDGER 2e: sem-inc (+1)
-STEP_LIMIT = 20_000_000
+STEP_LIMIT = 200_000_000
 
 # BE Dtype codes (decode_table domains.DT) -> numpy. FP8 (13-15), FP32R (11), 64-bit ints: no sourced numerics here.
 NP_DT = {2: np.dtype(np.int8), 3: np.dtype(np.uint8), 4: np.dtype(np.int16), 5: np.dtype(np.uint16),
@@ -195,6 +195,11 @@ ALU_BITVEC = {10: np.bitwise_and, 11: np.bitwise_or, 12: np.bitwise_xor, 16: np.
 # int ops (NIR names, decode_table ALU domain 196-212): native 32-bit integer math
 ALU_INT = {196: np.add, 197: np.multiply, 198: np.subtract, 207: np.maximum, 208: np.minimum, 201: np.equal,
            202: np.not_equal, 209: np.greater, 210: np.greater_equal, 211: np.less_equal, 212: np.less}
+# the unsigned 32-bit forms, 213-218 = MaxUint, MinUint, IsGtUint, IsGeUint, IsLeUint, IsLtUint: the order of the signed
+# block 207-212 (MaxInt ... IsLtInt) and the names libwalrus carries for the Uint variants; each code is the one nki's
+# maximum / minimum / greater / greater_equal / less_equal / less compiles to on uint32 GpSimd data (tests/sweep wave 3
+# sw_zgi__uint32_tt_*, BIRSim bit-exact)
+ALU_UINT = {213: np.maximum, 214: np.minimum, 215: np.greater, 216: np.greater_equal, 217: np.less_equal, 218: np.less}
 
 
 def _glibc_powf():
@@ -225,6 +230,8 @@ def alu_apply(op, a, b, opc, fld, *, ints=False):
         if op in ALU_INT:
             with np.errstate(over='ignore'):
                 return ALU_INT[op](a.astype(np.int64), np.asarray(b).astype(np.int64)).astype(np.int64)
+        if op in ALU_UINT:          # operands read as unsigned 32-bit whatever their declared signedness
+            return ALU_UINT[op](a.astype(np.int64) & 0xFFFFFFFF, np.asarray(b).astype(np.int64) & 0xFFFFFFFF).astype(np.int64)
         if op == 199:
             # integer divide: truncation toward zero, exact (BIRSim cells/unrefuse/sweep_idiv.py, full-range int32:
             # 0 / 8192 vs floor 4121, fp32-then-trunc 661; = nki.isa.scalar_alu 'integer division rounded toward zero')
@@ -315,10 +322,10 @@ def alu_bitvec(op, a, b, opc, fld):
 # mutation sweep: a corrupted num field made the engine expand a 256 GiB pattern before any bounds check. Each limit
 # is above what an in-bounds access without repeated addresses can need (SBUF partition 192 KiB; the largest static /
 # DGE transfer in the references is far below 32 MiB); only heavy address repetition (step 0 x huge num) can reach it.
-CAP_AP_ELEMS = 1 << 25            # elements expanded for one access pattern
+CAP_AP_ELEMS = 1 << 30            # elements expanded for one access pattern
 PER_RANK_TYPES = ('input', 'output', 'file', 'state-buffer', 'remote')   # shared by the rank's cores (not per core)
 CAP_PART_BYTES = 1 << 18          # bytes per partition for one compute-engine access (256 KiB > 192 KiB SBUF partition)
-CAP_DMA_BYTES = 1 << 25           # bytes for one DMA side (32 MiB)
+CAP_DMA_BYTES = 1 << 30           # bytes for one DMA side (1 GiB: above any task tensor)
 
 
 def ap_extent(steps, nums):
@@ -412,7 +419,7 @@ class HB:
     - two accesses to one word, at least one a write, with no happens-before order = RACE when the order is observable
       (a write that changes the word, or a read of a word an unordered write changed), FastTrack-style epochs at 4-byte
       words (ARCHITECTURE section 8)."""
-    MAXA = 256
+    MAXA = 1024
 
     def __init__(self, m):
         self.m = weakref.proxy(m); self.ids = {}; self.names = []; self.log = []; self.sh = {}; self.ntid = 0
@@ -520,7 +527,7 @@ class HB:
             out.append(idx[ok].tolist())
         return out
 
-    def analyze(self, max_iter=64):
+    def analyze(self, max_iter=512):
         """least fixpoint: start with no semaphore edges (program order, queues, barriers only), add every guaranteed edge,
         repeat until no edge is added (edges only grow: more edges -> more increments happens-after a waiter or an
         increment -> smaller counts -> more guarantees). Never assumes an edge it cannot derive."""
@@ -683,9 +690,13 @@ class Machine:
         self.tmap = tmap
         for name, arr in (inputs or {}).items():
             if name not in self.hbm: raise KeyError(f'input {name!r} is not a def.json var: {sorted(self.hbm)}')
-            v = self.hbm[name]; dt = TMAP_DT.get((tmap.get(name) or {}).get('dtype'))
+            tm = tmap.get(name) or {}; v = self.hbm[name]; dt = TMAP_DT.get(tm.get('dtype'))
             arr = np.asarray(arr)
             if dt is not None and is_fp8(dt) and arr.dtype.itemsize == 1: a = np.ascontiguousarray(arr).view(dt)   # fp8 input = its bytes
+            elif dt is not None and arr.dtype.itemsize == 2 * np.dtype(dt).itemsize and list(tm.get('tf_shape') or []) == [*arr.shape, 2]:
+                # a 64-bit kernel input the compiler declares as its two 32-bit words (tensor_map dtype int32, tf_shape the
+                # input's shape + [2]; tests/sweep wave 3 sw_zfo__offset64*): the input's own bytes, little-endian
+                a = np.ascontiguousarray(arr).view(np.uint8)
             else: a = np.ascontiguousarray(arr.astype(dt) if dt is not None else arr)
             raw = a.view(np.uint8).ravel()
             if raw.size != v.b.size: raise ValueError(f'input {name}: {raw.size} B, var size {v.b.size} B')
@@ -693,6 +704,8 @@ class Machine:
         # streams: kernel rows only (the pinned translation's wrapper ops carry no kernel-data semantics)
         self.streams = {k: rows for k, rows in neff.streams.items()}
         self.pc = {k: 0 for k in self.streams}
+        # cc label: u16 at byte 12 (decode_table cc.label; wave-3 sweep zlb: 64 sequential loops put label 933 at bytes 12-13,
+        # the a9 target, which is u32; the u8 reading aliased every label past 255)
         self.labels = {k: {_f(r, 'label'): i for i, r in enumerate(rows) if r.opcode == 0xcc} for k, rows in self.streams.items()}
         self.d5_count = {k: 0 for k in self.streams}
         self.d8_phase = {}                                   # (core, engine, index) -> 1 after the WRITE half
@@ -1166,13 +1179,21 @@ def d4_direct(m, ctx, dma_side, side_read, side_write):
     # completion semaphore. Closes OPEN-F1. Evidence the compiler relies on it: AWS moe_cte (c1 expert) PE Ldweights #34
     # reads Pool d4 #3's block (sem 12) ordered only through Pool d4 #21 (sem 11, issued later on Pool).
     enqueue(m, ctx, dge_queue(core, ctx), sem, inc, fn)
-    if m._rec is not None:
-        # dma.engines_per_transfer: the SBUF start partition of the on-chip side, as executed (register-relative addresses
-        # resolved): 'each DMA engine corresponds to 8 partition lanes' (nki-dma-overview.md:27,70) -> chip.timing lanes
-        chip = dst if dst[0] == 'chip' else (src if src[0] == 'chip' else None)
-        p0 = None if chip is None or not np.size(chip[2]) else int(np.min(chip[2])) >> 18
-        m._rec['dma'][-1]['p0'] = p0 if p0 is not None and p0 < PARTS else None     # >= PARTS: PSUM (engine map not sourced)
-        m._rec['dma'][-1]['hbm'] = src[0] == 'hbm' or dst[0] == 'hbm'      # hbm.pair_share: only HBM traffic shares the stack
+    record_dma_sides(m, src, dst)
+
+
+def record_dma_sides(m, src, dst):
+    """the executed transfer's sides on its func record, for every d4 form (direct, indirect, transposes): without them the
+    timing would price an extended DMA as one HBM crossing with no SBUF side, whatever it moves"""
+    if m._rec is None:
+        return
+    # dma.engines_per_transfer: the SBUF start partition of the on-chip side, as executed (register-relative addresses
+    # resolved): 'each DMA engine corresponds to 8 partition lanes' (nki-dma-overview.md:27,70) -> chip.timing lanes
+    chip = dst if dst[0] == 'chip' else (src if src[0] == 'chip' else None)
+    p0 = None if chip is None or not np.size(chip[2]) else int(np.min(chip[2])) >> 18
+    m._rec['dma'][-1]['p0'] = p0 if p0 is not None and p0 < PARTS else None     # >= PARTS: PSUM (engine map not sourced)
+    m._rec['dma'][-1]['hbm'] = src[0] == 'hbm' or dst[0] == 'hbm'      # hbm.pair_share: only HBM traffic shares the stack
+    m._rec['dma'][-1]['hbm_sides'] = int(src[0] == 'hbm') + int(dst[0] == 'hbm')   # an HBM -> HBM move crosses it twice
 
 
 def dge_queue(core, ctx):
@@ -1192,6 +1213,34 @@ def _remote_owner(m, name, meta, opc, fld):
     if own is None or own.type not in ('static-tmp', 'input', 'output', 'virtual') or int(own.meta.get('size') or -1) != int(meta.get('size') or -2):
         raise NotModeled(opc, fld, f'remote var {name!r}: no owner buffer {base!r} of the same size')
     return base, own.meta
+
+
+# static DMA descriptor compute ops: nki.isa.dma_compute ('fma', sources summed at scale 1) and nki.isa.sendrecv_compute
+# ('add' / 'min' / 'max': reduce_op(src, peer) into dst, api-nki-isa-local-collective.md sendrecv_compute; DOC_FACTS desc.op
+# set {fma, cast, add, min, max, transpose, copy}). 'The DMA engines perform all computations in float32 precision
+# internally' (dma_compute doc): each source cast to fp32, combined in list order, the result cast to the destination dtype.
+DESC_REDUCE = {'fma': np.add, 'add': np.add, 'min': np.minimum, 'max': np.maximum}
+
+
+def desc_reduce(m, core, plan_row, read):
+    """run one ('F', sources, to, to_dtype, op) row: read every source from the core that owns it, combine in fp32"""
+    _, ss, t, tdt, op = plan_row
+    acc = None
+    for (x, a) in ss:
+        owner = x[1] if x[0] == 'chip' and x[1] is not None else core
+        v = to_f32(np.frombuffer(np.ascontiguousarray(read(m, owner, (x[0], x[1], x[2], x[3], x[4], 1), f'c1 {op} from')).tobytes(), npdt(a, 'c1', 'from_dtype')))
+        acc = v.astype(np.float32) if acc is None else DESC_REDUCE[op](acc, v).astype(np.float32)
+    return t, np.ascontiguousarray(from_f32(acc, npdt(tdt, 'c1', 'to_dtype'))).view(np.uint8)
+
+
+def static_hbm_bytes(plan):
+    """bytes one c1 block moves across the HBM interface: every HBM-side source read plus the HBM-side destination write
+    (hbm.pair_share demand: an HBM -> HBM copy crosses it twice, an fma with k HBM sources k + 1 times)"""
+    n = 0
+    for p_ in plan:
+        sides = [x for x, _ in p_[1]] + [p_[2]] if p_[0] == 'F' else [p_[1], p_[2]]
+        n += sum(int(np.prod(x[4])) for x in sides if x[0] == 'hbm')
+    return n
 
 
 def _static_side(m, core, d, pre):
@@ -1243,10 +1292,8 @@ def h_c1(m, ctx):
             if nb != int(np.prod(t[4])) or nb % blk_b:
                 raise NotModeled('c1', 'desc.sizes', f'transpose: {nb} B vs to {int(np.prod(t[4]))} B, block {blk_b} B')
             plan.append(('T', s, t, ts[2], ts[3], E)); continue
-        if d.get('op') == 'fma':
-            # nki.isa.dma_compute (static form): dst = sum_i srcs[i] * scales[i], 'The DMA engines perform all computations
-            # in float32 precision internally', inputs cast to fp32, result cast to the destination dtype; scales must be
-            # 1.0 (doc). Sources added in list order (two sources: exact; BIRSim bit-exact, cells/unrefuse/sweep_dmac.py).
+        if d.get('op') in DESC_REDUCE:
+            # dma_compute fma (BIRSim bit-exact, cells/unrefuse/sweep_dmac.py) and sendrecv_compute add / min / max: DESC_REDUCE
             srcs = d.get('from_arr') or []
             if not (1 <= len(srcs) <= 16) or any(float(x.get('scale', 1)) != 1.0 for x in srcs):
                 raise NotModeled('c1', 'desc.fma', f'fma with {len(srcs)} sources / scales {[x.get("scale") for x in srcs]}: the doc allows 1-16 sources at scale 1.0')
@@ -1257,9 +1304,9 @@ def h_c1(m, ctx):
             n_el = int(np.prod(t[4])) // npdt(sdt[d['to_dtype']], 'c1', 'to_dtype').itemsize
             if any(int(np.prod(x[4])) // npdt(a, 'c1', 'from_dtype').itemsize != n_el for x, a in ss):
                 raise NotModeled('c1', 'desc.sizes', 'fma: element counts differ between sources and destination')
-            plan.append(('F', ss, t, sdt[d['to_dtype']])); continue
+            plan.append(('F', ss, t, sdt[d['to_dtype']], d['op'])); continue
         if d.get('op') not in ('copy', 'cast'):
-            raise NotModeled('c1', 'desc.op', f'static descriptor op {d.get("op")!r}: only copy / cast / fma are sourced')
+            raise NotModeled('c1', 'desc.op', f'static descriptor op {d.get("op")!r}: not in the documented set (copy / cast / fma / add / min / max / transpose)')
         s = _static_side(m, core, d, 'from'); t = _static_side(m, core, d, 'to')
         sdt = {'float32': 10, 'bfloat16': 6, 'int32': 8, 'uint32': 9, 'float16': 7, 'int8': 2, 'uint8': 3, 'int16': 4, 'uint16': 5}
         a, b = sdt.get(d.get('from_dtype')), sdt.get(d.get('to_dtype'))
@@ -1288,12 +1335,8 @@ def h_c1(m, ctx):
     def fn():
         for p_ in plan:
             if p_[0] == 'F':
-                acc = None
-                for (x, a) in p_[1]:
-                    v = to_f32(np.frombuffer(np.ascontiguousarray(_side_read(m, core, (x[0], x[1], x[2], x[3], x[4], 1), 'c1 fma from')).tobytes(), npdt(a, 'c1', 'from_dtype')))
-                    acc = v.astype(np.float32) if acc is None else (acc + v).astype(np.float32)
-                t = p_[2]; dt = npdt(p_[3], 'c1', 'to_dtype')
-                _side_write(m, core, (t[0], t[1], t[2], t[3], t[4], 1), np.ascontiguousarray(from_f32(acc, dt)).view(np.uint8), 'c1 fma to')
+                t, out = desc_reduce(m, core, p_, _side_read)
+                _side_write(m, core, (t[0], t[1], t[2], t[3], t[4], 1), out, f'c1 {p_[4]} to')
                 continue
             s, t = p_[1], p_[2]
             data = _side_read(m, s[1] if s[0] == 'chip' and s[1] is not None else core, (s[0], s[1], s[2], s[3], s[4], 1), 'c1 from')
@@ -1308,6 +1351,7 @@ def h_c1(m, ctx):
     # queue's engines rests on the compiler (t2, LEDGER 2e: the program waits only on the last of 8 triggers on qSPIO0,
     # i.e. the compiler treats the last completion as covering the earlier ones). Bracket, listed open (OPEN-F2).
     enqueue(m, ctx, (core.name, q), sem, 16, fn)
+    if m._rec is not None: m._rec['dma'][-1]['hbm_bytes'] = static_hbm_bytes(plan)
 
 
 DMA_PART = 1 << 18          # DMA on-chip address: partition p adds p << 18 (_chip_index)
@@ -1331,7 +1375,10 @@ def d4_extended(m, ctx, dma_side, side_read, side_write):
         # the bound itself is the da row's x_*_bound_bytes (checked below), so the registers are the check's enable
         raise NotModeled(opc, 'src_shape_reg/dst_shape_reg', f'bound-check registers on dge_op {dop}: not established')
     sdt, ddt = _f(r, 'src_dtype'), _f(r, 'dst_dtype')
-    if sdt != ddt: raise NotModeled(opc, 'src_dtype/dst_dtype', f'dge_op {dop} with a dtype cast: not sourced')
+    # a cast on gather / scatter (dge_op 1) converts each element source -> fp32 -> destination like every casting DMA
+    # (api-nki-isa-memory.md:61-62, dma_convert; wave-3 sweep zic: gather, gather with skip, scatter, BIRSim);
+    # transposes and compute RMW with a cast are not sourced
+    if sdt != ddt and dop != 1: raise NotModeled(opc, 'src_dtype/dst_dtype', f'dge_op {dop} with a dtype cast: not sourced')
     src = dma_side(m, core, ctx['eng'], r, 16, opc, ctx); dst = dma_side(m, core, ctx['eng'], r, 40, opc, ctx)
     sem, inc = _f(r, 'sem'), _f(r, 'sem_inc')
     if dop == 1:
@@ -1343,7 +1390,9 @@ def d4_extended(m, ctx, dma_side, side_read, side_write):
         # rows = ch x nb: nb indices per channel (batched vector_offset (P, nb), Stage 1 ind_gn__*), row k reads the index at
         # channel k % ch, column k // ch (the index tile column by column: BIRSim cells/valuepath/gathern.py, nb 2 / 4)
         nb = n0 // ch if ch and n0 % ch == 0 else 0
-        if n1 != 1 or nb < 1 or oth[4][0] * oth[4][1] * oth[5] != n0 * el:
+        es_i, es_o = (npdt(sdt, opc, 'src_dtype').itemsize, npdt(ddt, opc, 'dst_dtype').itemsize)[::1 if gather else -1]
+        el_o = el * es_o // es_i if el * es_o % es_i == 0 else 0     # one row's bytes on the other side (the cast's width)
+        if n1 != 1 or nb < 1 or not el_o or oth[4][0] * oth[4][1] * oth[5] != n0 * el_o:
             raise NotModeled(opc, 'src_num/dst_num', f'indirect pattern {ind[4]} x {el} B with {ch} index channels: rows not a multiple of the channels')
         nrow = n0
         idx_desc = ('chip', None, si or di, (DMA_PART, 4), (ch, nb), 4)     # ap_offsets: first dim innermost
@@ -1353,6 +1402,8 @@ def d4_extended(m, ctx, dma_side, side_read, side_write):
         oob_error = bool(x('x_oob_mode') & 4)
         cop = x('x_compute_op')
         if cop not in (0, 1): raise NotModeled(opc, 'da.x_compute_op', f'DMA compute op {cop}: only 1 (add, nki.isa.dma_compute reduce_op nl.add) is sourced')
+        if cop and sdt != ddt: raise NotModeled(opc, 'src_dtype/dst_dtype', 'indirect DMA compute with a dtype cast: not sourced')
+        cvt = (lambda b: dma_convert(np.ascontiguousarray(b).view(np.uint8), sdt, ddt, opc)) if sdt != ddt else (lambda b: b)
         edt = npdt(sdt, opc, 'src_dtype')
 
         def _add(old_b, new_b):
@@ -1374,23 +1425,26 @@ def d4_extended(m, ctx, dma_side, side_read, side_write):
                 rows.append((ind[0], ind[1], ind[2] + o, (ind[3][0], ind[3][1]), (1, 1), el))
             if gather:
                 if all(d is not None for d in rows):
-                    data = np.concatenate([side_read(m, core, d, 'd4 gather src') for d in rows])
+                    data = cvt(np.concatenate([side_read(m, core, d, 'd4 gather src') for d in rows]))
                     if cop:   # gather RMW 'dst(SB) = dst(SB) + src(HBM)[indices]' (doc, t1; BIRSim returns the plain gather: t2 gap, LEDGER 2zw-FIN)
                         data = _add(side_read(m, core, dst, 'd4 gather-add dst'), data)
                     side_write(m, core, dst, data, 'd4 gather dst')
                 else:
                     # skip with out-of-range rows: the in-range rows land in their own destination rows, the others keep
                     # their bytes (BIRSim cells/unrefuse/sweep_oob.py: destination preset 7.0 kept on every skipped row)
-                    if tuple(oth[4]) != (nrow, 1) or oth[5] != el:
+                    if sdt != ddt:
+                        # wave-3 zdc gather_skip float32 -> bfloat16: BIRSim differs from a per-row cast of the kept rows
+                        raise NotModeled(opc, 'src_dtype/dst_dtype', 'oob_mode skip with skipped rows and a dtype cast: not sourced')
+                    if tuple(oth[4]) != (nrow, 1) or oth[5] != el_o:
                         raise NotModeled(opc, 'dst_num', f'oob_mode skip with skipped rows into a destination of {oth[4]} x {oth[5]} B: row layout not one row per channel')
                     for p, d in enumerate(rows):
                         if d is None: continue
-                        dd = (oth[0], oth[1], oth[2] + p * oth[3][0], oth[3], (1, 1), el)
-                        v = side_read(m, core, d, 'd4 gather src')
+                        dd = (oth[0], oth[1], oth[2] + p * oth[3][0], oth[3], (1, 1), el_o)
+                        v = cvt(side_read(m, core, d, 'd4 gather src'))
                         if cop: v = _add(side_read(m, core, dd, 'd4 gather-add dst'), v)
                         side_write(m, core, dd, v, 'd4 gather dst')
             else:
-                data = side_read(m, core, src, 'd4 scatter src')
+                data = cvt(side_read(m, core, src, 'd4 scatter src'))
                 seen = {}
                 for p in range(nrow):
                     if rows[p] is None: continue
@@ -1405,7 +1459,7 @@ def d4_extended(m, ctx, dma_side, side_read, side_write):
                     v = data[p * el:(p + 1) * el]
                     if cop: v = _add(side_read(m, core, d, 'd4 scatter-add dst'), v)   # scatter RMW dst[idx] = dst[idx] + src
                     side_write(m, core, d, v, 'd4 scatter dst')
-        enqueue(m, ctx, dge_queue(core, ctx), sem, inc, fn); return
+        enqueue(m, ctx, dge_queue(core, ctx), sem, inc, fn); record_dma_sides(m, src, dst); return
     if dop == 2:
         R, Cn, rs = x('x_tile_rows'), x('x_tile_cols'), x('x_tile_row_step')
         es = npdt(sdt, opc, 'src_dtype').itemsize
@@ -1419,7 +1473,10 @@ def d4_extended(m, ctx, dma_side, side_read, side_write):
             # the verified 1-D blocks; each block is the BIRSim-verified 1-D transpose. G = 1 is the swept form.
             G, nb = _f(r, 'src_num'); bs, bd = _f(r, 'src_stride1'), _f(r, 'dst_stride1')
             gs, gd = _f(r, 'src_pstride'), _f(r, 'dst_pstride')
-            if src[5] != Cn * es or bd != R * es or _f(r, 'dst_bytes') != nb * R * es or tuple(_f(r, 'dst_num')) != (G, nb)                     or (G > 1 and (gd < nb * R * es or gs < Cn * es)):
+            # the block step only places a second block (nb > 1) and the group steps a second group (G > 1): with one block
+            # / group they are never used, so they constrain nothing (Kimi's 1 x 1 blocks of 16 x 128 carried dst step 2)
+            if src[5] != Cn * es or (nb > 1 and bd != R * es) or _f(r, 'dst_bytes') != nb * R * es or tuple(_f(r, 'dst_num')) != (G, nb) \
+                    or (G > 1 and (gd < nb * R * es or gs < Cn * es)):
                 raise NotModeled(opc, 'src_num/dst_bytes', f'HBM-source transpose form {G} x {nb} blocks of {R} x {Cn}, bytes {src[5]} / {_f(r, "dst_bytes")}, group steps {gs} / {gd}: not the swept form')
 
             def fn():
@@ -1428,16 +1485,22 @@ def d4_extended(m, ctx, dma_side, side_read, side_write):
                         a = side_read(m, core, (src[0], src[1], src[2] + g * gs + b * bs, (rs, 1), (R, 1), Cn * es), 'd4 transpose src').reshape(R, Cn, es)
                         side_write(m, core, ('chip', None, dst[2] + g * gd + b * bd, (DMA_PART, 1), (Cn, 1), R * es),
                                    np.ascontiguousarray(a.transpose(1, 0, 2)).reshape(-1), 'd4 transpose dst')
-            enqueue(m, ctx, dge_queue(core, ctx), sem, inc, fn); return
+            enqueue(m, ctx, dge_queue(core, ctx), sem, inc, fn); record_dma_sides(m, src, dst); return
         if src[5] != Cn * es or dst[5] != R * es: raise NotModeled(opc, 'src_bytes/dst_bytes', f'transpose tile {R} x {Cn} vs bytes {src[5]} / {dst[5]}')
         ds1 = x('c_dst_step1') or DMA_PART
-        sd = ('chip', None, src[2], (rs, 1), (R, 1), Cn * es)
-        dd = ('chip', None, dst[2], (ds1, 1), (Cn, 1), R * es)
+        # SBUF source: the same block grid as the HBM source (src_num (G, nb): G groups at src_pstride / dst_pstride, nb
+        # blocks at src_stride1 / dst_stride1), each block the verified 2-D transpose of R rows (row step x_tile_row_step)
+        # by Cn elements. G = nb = 1 is the 2-D tile; the multi-dimensional SBUF tiles carry the grid (wave-3 sweep).
+        G, nb = _f(r, 'src_num'); bs, bd = _f(r, 'src_stride1'), _f(r, 'dst_stride1')
+        gs, gd = _f(r, 'src_pstride'), _f(r, 'dst_pstride')
 
         def fn():
-            a = side_read(m, core, sd, 'd4 transpose src').reshape(R, Cn, es)
-            side_write(m, core, dd, np.ascontiguousarray(a.transpose(1, 0, 2)).reshape(-1), 'd4 transpose dst')
-        enqueue(m, ctx, dge_queue(core, ctx), sem, inc, fn); return
+            for g in range(G):
+                for b in range(nb):
+                    a = side_read(m, core, ('chip', None, src[2] + g * gs + b * bs, (rs, 1), (R, 1), Cn * es), 'd4 transpose src').reshape(R, Cn, es)
+                    side_write(m, core, ('chip', None, dst[2] + g * gd + b * bd, (ds1, 1), (Cn, 1), R * es),
+                               np.ascontiguousarray(a.transpose(1, 0, 2)).reshape(-1), 'd4 transpose dst')
+        enqueue(m, ctx, dge_queue(core, ctx), sem, inc, fn); record_dma_sides(m, src, dst); return
     if dop == 3:
         # DmaGatherTranspose (nisa.dma_transpose with vector_offset, doc 'Indirect transpose effectively performs:
         # flat_indices = indices.T.flatten()[:n]; gathered = src[flat_indices, :]; dst = gathered.T'): n = src_num[1]
@@ -1470,7 +1533,7 @@ def d4_extended(m, ctx, dma_side, side_read, side_write):
                 a = np.concatenate(rows).reshape(nr, P_, es)
                 side_write(m, core, ('chip', None, dst[2] + g * gd, (DMA_PART, 1), (P_, 1), nr * es),
                            np.ascontiguousarray(a.transpose(1, 0, 2)).reshape(-1), 'd4 gather-transpose dst')
-        enqueue(m, ctx, dge_queue(core, ctx), sem, inc, fn); return
+        enqueue(m, ctx, dge_queue(core, ctx), sem, inc, fn); record_dma_sides(m, src, dst); return
     raise NotModeled(opc, 'dge_op', f'dge_op {dop}: not one of the DMA extension ops (1 indirect, 2 transpose, 3 gather-transpose)')
 
 
@@ -1583,20 +1646,22 @@ def h_ea(m, ctx):
 def h_e8(m, ctx):
     """e8 CopyPredicated, scalar source (nki.isa.tensor_copy_predicated src = scalar): where predicate != 0 (inverted by
     reverse_pred, byte 33) dst = the immediate at 44; else dst unmodified. The immediate is stored in the data dtype (in_dtype,
-    byte 41) as its own bits: fp32 = f32 at 44-47 ('value'), bf16 = bf16 at 44-45 ('value_bf16'); BIRSim sweep
-    pr_cpred_scalar_{float32,bfloat16}_*. Other dtypes: encoding not seen, refused."""
+    byte 41) as its own bits, little-endian, its first itemsize bytes at 44: fp32 at 44-47, bf16 / fp16 at 44-45, fp8 e4m3 /
+    e5m2 at 44, integers as integers (int8 300 -> 0x2c: the doc's "integer narrowing retains the low bits"). BIRSim sweeps
+    pr_cpred_scalar_{float32,bfloat16}_* and tests/sweep wave 3 sw_zcp__* (fp16, fp8 e4m3 / e5m2, int8 / 16 / 32,
+    uint8 / 16 / 32, reverse_pred): bit-exact. An immediate whose dtype differs from dst's: conversion not sourced."""
     r = ctx['row']; opc = 'e8'; P = _f(r, 'parts_s')
     dp = npdt(_f(r, 'pred_dtype_s'), opc, 'pred_dtype_s'); do = npdt(_f(r, 'out_dtype'), opc, 'out_dtype')
     di = npdt(_f(r, 'in_dtype'), opc, 'in_dtype')
-    vf = {np.dtype(np.float32): 'value', np.dtype(ml_dtypes.bfloat16): 'value_bf16'}.get(np.dtype(di))
-    if vf is None: raise NotModeled(opc, 'in_dtype', f'scalar immediate in dtype {di}: encoding not sourced')
     if np.dtype(di) != np.dtype(do): raise NotModeled(opc, 'in_dtype', f'immediate dtype {di} != dst dtype {do}: conversion not sourced')
+    if np.dtype(di).itemsize > 4: raise NotModeled(opc, 'in_dtype', f'scalar immediate in dtype {di}: wider than the 4-byte slot at 44')
+    imm = np.frombuffer(_fbytes(r, 'value')[:np.dtype(di).itemsize], di)[0]
     pr = m.tread(ctx, _f(r, 'pred_addr'), _f(r, 'pred_step'), _f(r, 'pred_num'), P, dp, 'predicate')
     a, st, nm = _f(r, 'dst_addr'), _f(r, 'dst_step'), _f(r, 'dst_num')
     y = m.tread(ctx, a, st, nm, P, do, 'dst (kept where predicate is false)').copy()
     sel = pr.reshape(y.shape) != 0
     if _f(r, 'reverse_pred'): sel = ~sel
-    y[sel] = from_f32(np.full(int(sel.sum()), np.float32(_f(r, vf)), np.float32), do)
+    y[sel] = imm
     m.twrite(ctx, a, st, nm, P, do, y, 'dst')
 
 
@@ -2056,6 +2121,21 @@ def psum_accumulate_old(m, ctx, core, sp, p0, a, st, nm, M, odt, idx, opc):
     return old     # 2zw fp32 matmul composite: Ldweights fp32_mode -> stationary part (tests/test_fp32_split.py)
 
 
+def transpose_select(vals, mv, opc):
+    """Matmul transpose mode: out[m, n] = stationary[k*(n), m], k*(n) the last partition k whose moving element mv[k, n]
+    has a nonzero bit pattern (-0.0 selects); a column with none writes zero bits. The stationary's bits move unchanged
+    (no multiply). The identity moving tile gives the documented bit-accurate transpose (api-nki-isa-tensor.md:197-200);
+    BIRSim on tests/sweep wave 3 sw_zmm__128_T_* is bit-exact: random (every column takes row K - 1), permutation, scaled
+    permutation, two nonzeros per column (the later row), -0.0 entries, an all-zero column. NaN in the moving tile: not
+    swept, refused."""
+    if np.isnan(mv).any(): raise NotModeled(opc, 'transpose', 'transpose mode with NaN in the moving tile: selection not sourced')
+    nz = (mv != 0) | np.signbit(mv)
+    kstar = mv.shape[0] - 1 - np.argmax(nz[::-1], axis=0)
+    out = np.ascontiguousarray(vals[kstar, :].T)        # [M, N]: bit pattern kept (no arithmetic)
+    out[:, ~nz.any(axis=0)] = 0
+    return out
+
+
 def h_02(m, ctx):
     """02 Matmul: dst[M, N] (PSUM, partition = output column) = stationary.T @ moving (api-nki-isa-tensor.md:113-125), fp32
     accumulation (:222; trainium_inferentia2_arch.md:129); acc_flags bit 0 BeginMatmulGroup = overwrite, else accumulate
@@ -2097,14 +2177,7 @@ def h_02(m, ctx):
         raise NotModeled(opc, 'transpose', f"Matmul transpose {tr} vs its Ldweights transpose {w.get('tr')}: mixed-mode pair not sourced")
     if tr:
         if w['dt'] != dt: raise NotModeled(opc, 'dtype', 'transpose with stationary / moving dtypes differing')
-        # 2zw (decode mutation sweep): transpose mode is defined with an IDENTITY moving tile ('loading it as a stationary
-        # tile and using an identity matrix as the moving tile ... bit-accurate data transpose', api-nki-isa-tensor.md:197-200).
-        # The result below ignores the moving values, which is right ONLY for an identity: any other moving tile has no
-        # sourced result (silicon multiplies by it), so it is refused instead of graded as a clean transpose.
-        mv = to_f32(mov)
-        if mv.shape != (K, K) or not np.array_equal(mv, np.eye(K, dtype=np.float32)):
-            raise NotModeled(opc, 'transpose', f'transpose mode with a moving tile {mv.shape} that is not the {K} x {K} identity: result not sourced')
-        res = w['vals'].T                      # [M, K]: bit pattern kept (no arithmetic)
+        res = transpose_select(w['vals'], to_f32(mov), opc)
         odt = d
     else:
         S = to_f32(w['vals']); mv = to_f32(mov)
@@ -2317,7 +2390,9 @@ def h_49(m, ctx):
         v = 0
     else: raise NotModeled(opc, 'value', f'memset value encoding for dtype {dt} not sourced (non-zero value bytes)')
     a, st, nm = _slot(r, 'dst'); n = int(np.prod(nm))
-    m.twrite(ctx, a, st, nm, P, d, np.full((P, n), v, np.float32).astype(d), 'dst')
+    # the decoded value in the destination dtype itself: a float32 round trip would lose every integer past 2**24
+    # (uint32 -3 = 4294967293 -> 2**32, wrapped to 0; BIRSim sw_zms__uint32_{vector,gpsimd}_neg writes 4294967293)
+    m.twrite(ctx, a, st, nm, P, d, np.full((P, n), v, d), 'dst')
 
 
 def h_7e(m, ctx):
@@ -2435,11 +2510,13 @@ def h_e5(m, ctx):
     m.twrite(ctx, *_slot(r, 'dst'), P, dot, from_f32(y, dot), 'dst')
 
 
+CUM_IDENTITY = {4: 0.0, 5: 0.0, 6: 1.0, 8: -np.inf, 9: np.inf}     # ALU code of op1 -> reset_reduce seed
+
+
 def h_e6(m, ctx):
     """e6 TensorScalarCacheCumulative (nki.isa.tensor_scalar_cumulative): per partition acc = seed; for each element
     acc = op1(acc, op0(x, imm0)); out = acc; the Vector accumulator register keeps acc (nki_sim advanced.py:560-617).
-    accum_cmd (byte 12, BE AccumCmd): ZeroAccumulate 3 = reset (seed = op1 identity; executed only for op1 add / subtract,
-    where 'zero' and the identity agree), LoadAccumulate 4 = seed imm1 (f32 at 44, or a per-partition pointer),
+    accum_cmd (byte 12, BE AccumCmd): ZeroAccumulate 3 = reset (seed = op1 identity, CUM_IDENTITY), LoadAccumulate 4 = seed imm1 (f32 at 44, or a per-partition pointer),
     Accumulate 2 = continue from the register. imm0: f32 at 40 or pointer (ImmSrc byte 35)."""
     r = ctx['row']; opc = 'e6'; P = _f(r, 'parts_s'); core = ctx['core']
     di, do = npdt(_f(r, 'in_dtype_s'), opc, 'in_dtype_s'), npdt(_f(r, 'out_dtype_s'), opc, 'out_dtype_s')
@@ -2451,8 +2528,10 @@ def h_e6(m, ctx):
     elif i0 == 1: v0 = to_f32(m.tread(ctx, _f_u32(r, 'imm0'), (1,), (1,), P, np.dtype(np.float32), 'imm0'))
     else: raise NotModeled(opc, 'imm_src0', 'RegPtrImmediate')
     if cmd == 3:
-        if o1 not in (4, 5): raise NotModeled(opc, 'accum_cmd', f'ZeroAccumulate with op1 {o1}: zero vs op1 identity differ')
-        acc = np.zeros(P, np.float32)
+        # reset_reduce seeds op1's identity: 0 for add / subtract, 1 for mult, -inf for max, +inf for min (the doc's
+        # pseudocode, api nki.isa.tensor_scalar_cumulative; op1 is limited to those five)
+        if o1 not in CUM_IDENTITY: raise NotModeled(opc, 'op1', f'op1 {o1}: the doc limits op1 to add / subtract / mult / max / min')
+        acc = np.full(P, CUM_IDENTITY[o1], np.float32)
     elif cmd == 4:
         i1 = _f(r, 'imm_src1')
         if i1 == 0: acc = np.full(P, _f_f32(r, 'imm1_s'), np.float32)
@@ -2764,9 +2843,9 @@ def h_a7(m, ctx):
     """a7 Move (PROPOSED P2): move_source 1 = Immediate (dst_regs[i] <- imms[i]), 0 = registers (src_regs[i] -> dst_regs[i])."""
     r = ctx['row']
     n = _f(r, 'num_mov'); src = _f(r, 'move_source'); dst = _f(r, 'dst_regs')
-    # P2 ACCEPTED 2zw for move_source 1 = Immediate only (prereg/2zw_loopop_join_add1.md: 20 register-verified NIR pairs, 0 exceptions);
-    # move_source 0 (register source) has no joined pair: proposed only.
-    if src != 1 and not m.proposed: raise NotModeled('a7', 'move_source', f'move_source {src}: only 1 (Immediate) is accepted (DECODE_ISSUES P2)')
+    # P2 ACCEPTED 2zw for move_source 1 = Immediate (prereg/2zw_loopop_join_add1.md: 20 register-verified NIR pairs, 0 exceptions)
+    # and for move_source 0 = registers (wave-3 sweep zcf: if_else on 7 compares and fori_loop with a run-time lower bound,
+    # BIRSim bit-exact on both engines).
     if not 1 <= n <= 8: raise NotModeled('a7', 'num_mov', f'{n}')
     if src == 1:
         for j in range(n): m.reg_write(ctx, dst[j], _f(r, 'imms')[j])
@@ -2781,9 +2860,8 @@ def h_a8(m, ctx):
     (nki.isa.register_alu / scalar_alu, api-nki-isa-misc.md:1325)."""
     r = ctx['row']
     op = _f(r, 'op'); form = _f(r, 'form')
-    # P3 ACCEPTED 2zw for form 1 = immediate src1 only (prereg/2zw_loopop_join_add1.md: 29 register-verified NIR pairs, 0 exceptions);
-    # form 0 (register src1) has no joined pair: proposed only.
-    if form != 1 and not m.proposed: raise NotModeled('a8', 'form', f'form {form}: only 1 (immediate) is accepted (DECODE_ISSUES P3)')
+    # P3 ACCEPTED 2zw for form 1 = immediate src1 (prereg/2zw_loopop_join_add1.md: 29 register-verified NIR pairs, 0 exceptions)
+    # and for form 0 = register src1 (wave-3 sweep zcf, the same 8 kernels, BIRSim bit-exact on both engines).
     a = np.int64(np.uint32(m.reg_read(ctx, _f(r, 'src0_reg'))).view(np.int32))
     if form == 1: b = np.int64(_f(r, 'imm'))
     elif form == 0: b = np.int64(np.uint32(m.reg_read(ctx, _f(r, 'src1_reg'))).view(np.int32))
@@ -2815,13 +2893,15 @@ def h_a9(m, ctx):
     a = int(np.uint32(m.reg_read(ctx, _f(r, 'reg_a'))).view(np.int32))
     b = int(np.uint32(m.reg_read(ctx, _f(r, 'reg_b'))).view(np.int32)) if _f(r, 'reg_operand') else int(np.uint32(_f(r, 'imm')).view(np.int32))
     if m.taint: raise ValueDependency('a9', 'value.branch', 'branch condition register holds an UNKNOWN value')
+    # 3 = IsEQ, 4 = IsNE (wave-3 sweep zcf while_loop: the header exits on cond 3 against 0 and the back edge repeats on
+    # cond 4 against 0, the only reading of 'loop while v != 0'; BIRSim bit-exact on both engines)
     if cond == 1: take = a < b
+    elif cond == 3: take = a == b
+    elif cond == 4: take = a != b
     elif cond == 5: take = a >= b
     else: raise NotModeled('a9', 'byte 12', f'condition {cond}')
     if take:
         lab = _f(r, 'target_label')
-        if lab > 0xff:          # cc 'label' is u8 in the table: a wider target cannot be matched without aliasing (2zw)
-            raise NotModeled('a9', 'target_label', f'target label {lab} > 255: cc label width (u8) would alias; wider labels not sourced')
         tgt = m.labels[ctx['key']].get(lab)
         if tgt is None: raise Fault('OOB', f'a9 target label {lab} not on this stream (load error M-LABEL)')
         return tgt + 1
@@ -2911,8 +2991,6 @@ def prescan(neff, proposed=False):
             if r.opcode not in HANDLERS:
                 if e not in ACCESS_ONLY_ENGINES or r.opcode in NO_ACCESS_ONLY:
                     out.append(dict(core=c, engine=e, index=r.index, opcode=op, field='opcode', reason='no functional handler'))
-            elif ((r.opcode == 0xa7 and _f(r, 'move_source') != 1) or (r.opcode == 0xa8 and _f(r, 'form') != 1)) and not proposed:
-                out.append(dict(core=c, engine=e, index=r.index, opcode=op, field='proposed', reason='needs a PROPOSED reading (DECODE_ISSUES.md)'))
             if r.opcode != 0xda and (_h(r, 'wait_mode') not in (0, WAIT_GE) or _h(r, 'update_mode') not in (0, UPD_INC)):
                 out.append(dict(core=c, engine=e, index=r.index, opcode=op, field='header', reason=f"wait mode {_h(r, 'wait_mode'):#x} / update mode {_h(r, 'update_mode'):#x}"))
     return out

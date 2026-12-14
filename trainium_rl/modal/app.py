@@ -4,7 +4,7 @@ Volume; grading never runs here (it runs on CPU beside the client).
 
   modal volume put trainium-rl <local sft dir> /data/<name>
   modal run trainium_rl/modal/app.py::sft --config trainium_rl/recipes/<config>.yaml --run <name>
-  TRL_SERVE_MODEL=/mnt/trl/ckpt/<name> modal deploy trainium_rl/modal/app.py   # then point eval_nki at the URL
+  TRL_SERVE_MODEL=/mnt/trl/ckpt/<name> TRL_APP_NAME=trl-<name> modal deploy trainium_rl/modal/app.py   # its URL is the base_url
 """
 
 import os
@@ -23,7 +23,7 @@ SERVE_TIMEOUT_S = 2 * 3600
 # and handed to the vllm process alone
 VLLM_PYTHONPATH = "/opt/vllm_patches:/opt/nccl_compat"
 
-app = modal.App("trainium-rl")
+app = modal.App(os.environ.get("TRL_APP_NAME", "trainium-rl"))  # one name per served checkpoint, read at deploy
 volume = modal.Volume.from_name("trainium-rl", create_if_missing=True, version=2)
 hf_secret = modal.Secret.from_name("huggingface-secret")
 cache_env = {
@@ -37,12 +37,14 @@ train_image = (
     .entrypoint([])
     .env({**cache_env, "TMPDIR": "/tmp", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
     .add_local_dir("trainium_rl/recipes", "/workspace/trainium_rl/recipes")
+    .add_local_file("trainium_rl/tools/wise_blend.py", "/workspace/trainium_rl/tools/wise_blend.py")
 )
 serve_image = (
     modal.Image.from_registry(f"public.ecr.aws/whitecircle/halo:vllm-0.32.0-{HALO_TAG}")
     .entrypoint([])
     .run_commands("ln -sf \"$(command -v python3)\" /usr/local/bin/python")  # Modal reads the Python version off `python`
-    .env({**cache_env, "VLLM_ENFORCE_STRICT_TOOL_CALLING": "0", "PYTHONPATH": ""})
+    # the container re-imports this module: the deploy's model reaches it only through the image's environment
+    .env({**cache_env, "VLLM_ENFORCE_STRICT_TOOL_CALLING": "0", "PYTHONPATH": "", "TRL_SERVE_MODEL": SERVE_MODEL})
     .add_local_file("jinja-templates/gpt-oss/gpt-oss-harmony.jinja", "/templates/gpt-oss-harmony.jinja")
 )
 
@@ -61,6 +63,31 @@ def sft(config: str, run: str, extra: str = "") -> None:
     ]
     try:
         subprocess.run(cmd, cwd="/workspace", check=True)
+    finally:
+        volume.commit()
+
+
+@app.function(image=train_image, cpu=8.0, memory=65536, volumes={VOLUME_ROOT: volume}, secrets=[hf_secret], timeout=4 * 3600)
+def push_hf(path: str, name: str, repo_type: str, card: str) -> str:
+    """a Volume directory pushed to a PUBLIC HuggingFace repo <the token's user>/<name> with ``card`` as its README;
+    returns the repo id"""
+    from huggingface_hub import HfApi  # noqa: PLC0415  (present only in the training image)
+    api = HfApi()
+    repo = f"{api.whoami()['name']}/{name}"
+    api.create_repo(repo, repo_type=repo_type, private=False, exist_ok=True)
+    api.upload_file(path_or_fileobj=card.encode(), path_in_repo="README.md", repo_id=repo, repo_type=repo_type)
+    api.upload_folder(folder_path=path, repo_id=repo, repo_type=repo_type,
+                      ignore_patterns=["resume_adapter/**", "optimizer*", "scheduler*", "rng_state*", "*.pt", "*.pth",
+                                       "trainer_state.json", "training_args.bin", "global_step*/**"])
+    return repo
+
+
+@app.function(image=train_image, cpu=8.0, memory=98304, volumes={VOLUME_ROOT: volume}, secrets=[hf_secret], timeout=3600)
+def blend(tuned: str, alpha: float, out: str) -> None:
+    """WiSE-FT blend of a checkpoint on the Volume toward the base (trainium_rl/tools/wise_blend.py), CPU only."""
+    try:
+        subprocess.run(["python", "/workspace/trainium_rl/tools/wise_blend.py", "--tuned", tuned, "--alpha", str(alpha),
+                        "--out", out], check=True)
     finally:
         volume.commit()
 

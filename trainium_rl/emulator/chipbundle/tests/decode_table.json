@@ -126,8 +126,8 @@
   "cc": {
    "label": {
     "offset": 12,
-    "width": 1,
-    "encoding": "u8",
+    "width": 2,
+    "encoding": "u16",
     "endian": "little",
     "map": null,
     "source": "FIELDS_2z.md:137",

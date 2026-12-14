@@ -1,0 +1,36 @@
+{
+  "citation": "",
+  "description": "",
+  "features": {
+    "prompt": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "answer": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "family": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "level": {
+      "dtype": "int64",
+      "_type": "Value"
+    },
+    "dtype": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "mode": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "task_id": {
+      "dtype": "string",
+      "_type": "Value"
+    }
+  },
+  "homepage": "",
+  "license": ""
+}

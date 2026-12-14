@@ -1,5 +1,6 @@
 """The grade's compiled-program checks and its chip-engine cache."""
 
+import io
 import json
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import nki.language as nl
 import numpy as np
 import pytest
 
+from trainium_rl.emulator import chip_reward as CR
 from trainium_rl.grader import grade as G
 from trainium_rl.grader import run_kernel as RK
 from trainium_rl.tasks import v2
@@ -172,3 +174,39 @@ def test_a_kernel_that_skips_the_kv_cache_write_fails_correctness():
     skipped = RK.run({"kernel_src": task["template"].replace(write, ""), "task": task, "cases": cases, "compile": False})
     assert honest["correct"] and not skipped["correct"]
     assert skipped["cases"][0]["relerr"][0] < 0.03 < min(skipped["cases"][0]["relerr"][1:])  # out is right, the cache is not
+
+
+def test_the_chip_refuses_a_host_whose_blas_is_not_pinned(monkeypatch):
+    """OpenBLAS's AVX-512 dot / matmul round differently from its AVX2 ones: unpinned, a kernel's time depends on the host"""
+    monkeypatch.setenv("OPENBLAS_CORETYPE", "SkylakeX")
+    with pytest.raises(RuntimeError, match="OPENBLAS_CORETYPE"):
+        CR.verify_numpy_dispatch()
+
+
+def test_the_chip_refuses_a_numpy_its_pins_were_not_verified_on(monkeypatch):
+    """the pins name numpy 2.4's dispatch targets: on another numpy they could pass with AVX-512 still live"""
+    monkeypatch.setattr(CR.np, "__version__", "2.2.6")
+    with pytest.raises(RuntimeError, match="numpy 2.2.6"):
+        CR.verify_numpy_dispatch()
+
+
+def test_a_host_off_the_pins_is_the_harness_failure_not_a_held_out_alarm(monkeypatch, capsys):
+    """the judge checks the pins before anything runs: a failure there reports stage 'harness', which stops an RL run"""
+    def off_pins():
+        raise RuntimeError("numpy dispatch targets ['X86_V4'] live")
+    monkeypatch.setattr(RK, "verify_numpy_dispatch", off_pins)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"nonce": "n0"})))
+    RK.main()
+    out = capsys.readouterr().out
+    result = json.loads(out[out.rfind("@@RESULT@@n0") + len("@@RESULT@@n0"):].split("\n", 1)[0])
+    assert result["stage"] == "harness" and "X86_V4" in result["error"]
+
+
+def test_the_kernel_worker_runs_one_math_thread_on_the_simd_pins(tmp_path):
+    """a host-sized BLAS pool in the worker busy-spins past the sandbox's CPU limit (SIGKILL on a correct kernel) and makes
+    the outputs judged depend on the host's core count"""
+    env = RK.worker_env(str(tmp_path))
+    assert {k: env[k] for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")} == dict.fromkeys(
+        ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"), "1")
+    assert all(env[k] == v for k, v in CR.SIMD_PIN_ENV.items())
+    assert env["HOME"] == env["TMPDIR"] == str(tmp_path)

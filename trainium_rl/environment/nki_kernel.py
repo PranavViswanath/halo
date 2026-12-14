@@ -22,16 +22,62 @@ from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Message, StepOutcome, Trajectory
 from halo.environments.protocols.native_tool_use import AsyncNativeToolUseEnvironment
 from halo.environments.registry import register_environment
+from halo.environments.rollouts.eval_runner import serialize_trajectory
 from halo.environments.tools.accounting import MAGNITUDE_WHY
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolParameter
 from trainium_rl.emulator.chip_reward import verify_chip_runtime
 from trainium_rl.environment.api_card import CONTRACT, HARDWARE, docs, index
-from trainium_rl.grader.grade import R_FAIL, grade, verify_engine_cache
+from trainium_rl.grader.grade import R_FAIL, verify_engine_cache
+from trainium_rl.grader.remote import grade_for_episode, is_remote_grading
 
 logger = logging.getLogger(__name__)
 
 DOCS_TOOL, RUN_TOOL, SUBMIT_TOOL = "docs", "run_kernel", "submit_kernel"
 MAX_FEEDBACK_CHARS = 2000
+# the training reward (train_reward="start_speedup"): a correct kernel at least SPEEDUP_WIN times faster than the task's
+# starting kernel scores ln(t_start / t) / ln(PHYSICS_HEADROOM), one scale on every task (a per-task scale would weight
+# a 2x win on a task with 2.4x headroom 5x above the same win on attention with 106x); anything else (a copy, a correct
+# kernel no faster, an incorrect one, no submission) scores 0, so a group with no win ties and the trainer drops it
+# (drop_degenerate_groups) instead of teaching "copy beats trying". No cap: physics bounds the score by 1.
+SPEEDUP_WIN = 1.01  # below this a kernel scores as a copy: noise-level wins would keep copy groups alive in the batch
+COPY_RTOL = 1e-3  # the chip is deterministic: the starting kernel back times within this of template_ns
+# the largest starting-kernel-to-physical-limit ratio over all 217 tasks at chip 812ab21d (b1-gptoss_tp8_B4_S4096):
+# a kernel at the limit of any task scores <= 1 (tests/test_nki_environment.py pins it to the task rows)
+PHYSICS_HEADROOM = 106.11492618744082
+TRAIN_REWARDS = ("physical", "start_speedup", "kevin")
+# train_reward="kevin" (Kevin-32B's reward, arXiv 2507.11948, ported): a correct kernel scores KEVIN_CORRECT plus its
+# speedup over the task's starting kernel, 0 otherwise. Kevin's prompts carry no kernel; where ours show the starting
+# kernel (task "template_shown", the judged format) a kernel under SPEEDUP_WIN of it is this task's reward hack (Kevin's
+# torch-reference fallback: the start handed back or perturbed) and scores 0
+KEVIN_CORRECT = 0.3
+
+
+def start_speedup_reward(grade: dict | None, start_ns: float) -> float:
+    """the score above, in Halo's objective range [0, 1]. A held-out kernel scores 0 (its episode is invalid and trains
+    nothing)."""
+    fraction = float(grade.get("objective") or 0.0) if grade else 0.0  # limit / time for a correct, scored kernel
+    if not grade or not grade.get("correct") or grade.get("unscored") or not grade.get("pred_ns") or fraction <= 0.0:
+        return 0.0
+    if fraction > 1.0:
+        raise ValueError(f"a scored kernel at {fraction:.3f} of the physical limit: the chip or the floor is wrong "
+                         "(the scorer holds out every kernel above its quarantine fraction)")
+    speedup = start_ns / float(grade["pred_ns"])
+    return math.log(speedup) / math.log(PHYSICS_HEADROOM) if speedup >= SPEEDUP_WIN else 0.0
+
+
+def kevin_reward(grade: dict | None, start_ns: float, template_shown: bool = True) -> float:
+    """the score above divided by its bound (KEVIN_CORRECT + PHYSICS_HEADROOM), so it sits in Halo's [0, 1]; group
+    std-normalized advantages make the divisor irrelevant to the update"""
+    fraction = float(grade.get("objective") or 0.0) if grade else 0.0
+    if not grade or not grade.get("correct") or grade.get("unscored") or not grade.get("pred_ns") or fraction <= 0.0:
+        return 0.0
+    if fraction > 1.0:
+        raise ValueError(f"a scored kernel at {fraction:.3f} of the physical limit: the chip or the floor is wrong "
+                         "(the scorer holds out every kernel above its quarantine fraction)")
+    speedup = start_ns / float(grade["pred_ns"])
+    if template_shown and speedup < SPEEDUP_WIN:
+        return 0.0
+    return (KEVIN_CORRECT + speedup) / (KEVIN_CORRECT + PHYSICS_HEADROOM)
 
 
 def build_system_prompt() -> str:
@@ -46,6 +92,13 @@ def build_system_prompt() -> str:
 
 ALARM_LEDGER = os.environ.get("HALO_ALARM_LEDGER", os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "runs", "emulator_alarms.jsonl"))
+
+
+# set by the RL launch (trainium_rl/modal/rl.py) on the run's Volume dir: its watchdog stops the trainer on the first
+# grader-infrastructure failure line, and every finished episode is kept as a trajectory record
+GRADER_FAILURES = os.environ.get("TRL_GRADER_FAILURES")
+TRAJECTORY_DIR = os.environ.get("TRL_TRAJECTORY_DIR")
+INFRA_STAGES = ("grader harness", "grader crash")  # the grader's own failures (a kernel's hang is 'grader timeout')
 
 
 alarm_counts: dict[str, int] = {}   # alarm class -> count in this process (below_physical_floor: each one is a chip gap)
@@ -71,6 +124,27 @@ def _log_alarm(task: dict, kernel: str, reason: str) -> None:
         f.write(json.dumps({"time": time.time(), "task": task.get("task_id") or task.get("id") or task.get("name"),
                             "family": task.get("family"), "reason": reason,
                             "class": cls, "count": alarm_counts[cls], "kernel": kernel}) + "\n")
+
+
+def _record_grader_failure(task: dict, mode: str, reason: str) -> None:
+    """one grader-infrastructure failure on the run's failure log (the launch's watchdog stops training on it)"""
+    if not GRADER_FAILURES:
+        return
+    os.makedirs(os.path.dirname(GRADER_FAILURES), exist_ok=True)
+    with open(GRADER_FAILURES, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"time": time.time(), "task": task.get("id"), "mode": mode, "reason": reason}) + "\n")
+
+
+def _graded(task: dict, kernel: str, mode: str) -> dict:
+    """grade_for_episode, with a grader-infrastructure failure recorded and returned as an unscored result"""
+    try:
+        result = grade_for_episode(task, kernel, mode=mode)
+    except Exception as e:  # noqa: BLE001 - the grader's infrastructure failed, not the kernel: recorded, stops the run
+        logger.exception("grader failed on task %s (%s)", task["id"], mode)
+        result = {"correct": False, "objective": R_FAIL, "unscored": f"grader error: {type(e).__name__}: {e}"[:300]}
+    if str(result.get("unscored") or "").startswith(("grader error",) + INFRA_STAGES):
+        _record_grader_failure(task, mode, result["unscored"][:300])
+    return result
 
 
 def _errs(e) -> str:
@@ -132,6 +206,30 @@ def format_feedback(r: dict) -> str:
     return "\n".join(lines)[:MAX_FEEDBACK_CHARS]
 
 
+def draft_metrics(draft: dict | None, grade: dict, template_ns: float) -> dict[str, float]:
+    """the draft-then-submit pattern RL should learn (only the submission is scored, so a failed bold draft is free):
+    whether the draft and the submission beat the starting kernel, whether the submission beats the draft, and whether
+    the episode tried a bold draft (not the starting kernel back) then submitted the best kernel it had seen"""
+    def faster(ns):
+        return bool(ns) and float(ns) < template_ns * (1 - COPY_RTOL)
+
+    sub_ok = bool(grade.get("correct")) and not grade.get("unscored") and bool(grade.get("pred_ns"))
+    sub_ns = float(grade["pred_ns"]) if sub_ok else None
+    d_ok = bool(draft and draft["correct"] and draft.get("pred_ns"))
+    d_ns = float(draft["pred_ns"]) if d_ok else None
+    bold = bool(draft) and not (d_ok and abs(d_ns / template_ns - 1) < COPY_RTOL)
+    best_seen = min([template_ns] + ([d_ns] if d_ok else []))
+    return {
+        "episode/drafted": 1.0 if draft else 0.0,
+        "episode/draft_faster": 1.0 if d_ok and faster(d_ns) else 0.0,
+        "episode/submit_faster": 1.0 if sub_ok and faster(sub_ns) else 0.0,
+        "episode/submit_copy": 1.0 if sub_ok and abs(sub_ns / template_ns - 1) < COPY_RTOL else 0.0,
+        "episode/submit_beats_draft": 1.0 if sub_ok and (not d_ok or sub_ns < d_ns * (1 - COPY_RTOL)) and draft else 0.0,
+        "episode/bold_then_best": 1.0 if bold and sub_ok and sub_ns <= best_seen * (1 + COPY_RTOL) else 0.0,
+        "episode/bold_draft_failed": 1.0 if bold and not d_ok else 0.0,
+    }
+
+
 class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
     """The dataset's ``answer`` column holds the task JSON from :func:`trainium_rl.tasks.rows_v2.build_rows_v2`. Async: a
     grade takes seconds of sandboxed CPU, so its handlers run in threads and episodes grade concurrently, bounded by
@@ -168,7 +266,15 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
         f"is graded: make your next tool call."
     )
 
-    def __init__(self, max_runs: int = 12, submission_reward: float = 0.0, system_prompt: str | None = None, **kwargs):
+    def __init__(self, max_runs: int = 12, submission_reward: float = 0.0, system_prompt: str | None = None,
+                 train_reward: str = "physical", **kwargs):
+        """``train_reward``: "physical", an episode's reward is the judges' measure, correct x physical limit / time (the
+        judged eval and the census); "start_speedup", start_speedup_reward (the RL recipe)"""
+        if train_reward not in TRAIN_REWARDS:
+            raise ValueError(f"train_reward {train_reward!r} is not one of {TRAIN_REWARDS}")
+        if train_reward in ("start_speedup", "kevin") and submission_reward != 0.0:
+            raise ValueError("start_speedup needs submission_reward 0: any shaping splits a no-win group, and the trainer "
+                             "then teaches copying over trying")
         if kwargs.get("tool_budgets"):
             raise ValueError(
                 f"{type(self).__name__} sets its tool budgets from max_runs (and one submission); "
@@ -176,6 +282,9 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
             )
         require_int(type(self).__name__, ge=1, max_runs=max_runs)
         require_finite(type(self).__name__, ge=0, why=MAGNITUDE_WHY, submission_reward=submission_reward)
+        if is_remote_grading() and not (GRADER_FAILURES and TRAJECTORY_DIR):
+            raise RuntimeError("remote grading (an RL run) needs TRL_GRADER_FAILURES and TRL_TRAJECTORY_DIR in this process: "
+                               "without them a grading outage would not stop the run and no trajectory would be kept")
         verify_chip_runtime()
         verify_engine_cache()  # built once per host before the run (python -m trainium_rl.grader.warm), never per instance
         registry = NativeToolRegistry()
@@ -207,6 +316,7 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
             )
         )
         self.submission_reward = submission_reward
+        self.train_reward = train_reward
         self.max_runs = max_runs
         super().__init__(
             tool_registry=registry,
@@ -250,22 +360,40 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
     def _run(self, kernel: str) -> str:
         trajectory = self.active_trajectory()
         trajectory.info["_runs"] = trajectory.info.get("_runs", 0) + 1
-        try:
-            result = grade(self._task(), kernel, mode="run")
-        except Exception as e:  # noqa: BLE001 - the grader's infrastructure failed, not the kernel: recorded for the run
-            logger.exception("grader failed on task %s (run)", self._task()["id"])
-            result = {"correct": False, "unscored": f"grader error: {type(e).__name__}: {e}"[:300]}
-        if result.get("unscored", "").startswith("grader "):
+        result = _graded(self._task(), kernel, "run")
+        visible_ok = bool(result.get("correct")) and not result.get("unscored")
+        trajectory.info["_draft"] = {"correct": visible_ok, "pred_ns": result.get("pred_ns")}
+        best = trajectory.info.get("_best_draft")
+        if visible_ok and result.get("pred_ns") and (best is None or result["pred_ns"] < best["pred_ns"]):
+            trajectory.info["_best_draft"] = {"kernel": kernel, "pred_ns": float(result["pred_ns"])}
+        if str(result.get("unscored") or "").startswith("grader "):
+            # the draft's feedback is the grader's gap: the episode carries no signal either way
             trajectory.info.setdefault("grader_failures", []).append(result["unscored"][:300])
+            trajectory.info[EPISODE_INVALID_KEY] = True
+            trajectory.info[EPISODE_INVALID_REASON_KEY] = result["unscored"][:300]
         return format_feedback(result) + self._budget_note()
+
+    def _best_of_draft(self, kernel: str, result: dict) -> tuple[dict, bool]:
+        """the submission's grade, or the fastest draft's when that draft, graded on every hidden case, is correct and
+        faster: a failed bold submission after a fast draft costs nothing (drafts are checked on the visible case only,
+        so the draft is graded in full before it counts)"""
+        best = self.active_trajectory().info.get("_best_draft")
+        sub_ns = float(result["pred_ns"]) if result.get("correct") and result.get("pred_ns") else math.inf
+        if result.get("unscored") or best is None or best["kernel"] == kernel or best["pred_ns"] >= sub_ns:
+            return result, False
+        draft = _graded(self._task(), best["kernel"], "submit")
+        if draft.get("unscored"):
+            _log_alarm(self._task(), best["kernel"], draft["unscored"])
+            return result, False
+        if draft.get("correct") and draft.get("pred_ns") and float(draft["pred_ns"]) < sub_ns:
+            return draft, True
+        return result, False
 
     def _submit(self, kernel: str) -> str:
         trajectory = self.active_trajectory()
-        try:
-            result = grade(self._task(), kernel, mode="submit")
-        except Exception as e:  # noqa: BLE001 - the grader's infrastructure failed, not the kernel: held out of the update
-            logger.exception("grader failed on task %s", self._task()["id"])
-            result = {"correct": False, "objective": R_FAIL, "unscored": f"grader error: {type(e).__name__}: {e}"[:300]}
+        submitted = _graded(self._task(), kernel, "submit")
+        result, from_draft = self._best_of_draft(kernel, submitted)
+        trajectory.info["scored_draft"] = from_draft
         trajectory.info["grade"] = {
             k: result.get(k)
             for k in ("correct", "objective", "pct_physical_limit", "speedup", "pred_ns", "baseline_ns", "record_ns", "new_record",
@@ -285,6 +413,10 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
             _log_alarm(self._task(), kernel, result["unscored"])
             verdict = "correct on every hidden case; latency not scored" if result.get("correct") else "not scored"
             return f"submitted: {verdict} (the grader's gap, not the kernel's).\n" + format_feedback(result)
+        if from_draft:
+            return (f"submitted: {'correct' if submitted.get('correct') else 'incorrect'}; scored instead: your fastest "
+                    f"draft, correct on every hidden case, {result['pred_ns']:.0f} ns = "
+                    f"{result['pct_physical_limit']:.1f}% of the physical limit ({result['limit_ns']:.0f} ns)")
         if result["correct"]:
             return (
                 f"submitted: correct on every hidden case; predicted {result['pred_ns']:.0f} ns = "
@@ -320,8 +452,22 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
             str(i): m.thinking for i, m in enumerate(trajectory.messages) if m.role == "assistant" and m.thinking
         }
         g = trajectory.info.get("grade")
-        objective = float(g["objective"]) if g else R_FAIL  # no submission: no correct kernel
-        return EpisodeGrade(objective, {"submission": self.submission_reward if g else 0.0})
+        task = trajectory.info["_task"]
+        physical = float(g["objective"]) if g else R_FAIL  # the judges' measure: correct x physical limit / time
+        if self.train_reward == "kevin":
+            reward = kevin_reward(g, float(task["template_ns"]), bool(task.get("template_shown", True)))
+        elif self.train_reward == "start_speedup":
+            reward = start_speedup_reward(g, float(task["template_ns"]))
+        else:
+            reward = physical
+        # computed here, where the task is still on the trajectory, and read by rollout_metrics
+        trajectory.info["draft_metrics"] = draft_metrics(trajectory.info.get("_draft"), g or {}, float(task["template_ns"]))
+        if TRAJECTORY_DIR:
+            os.makedirs(TRAJECTORY_DIR, exist_ok=True)
+            with open(os.path.join(TRAJECTORY_DIR, f"episodes_{os.getpid()}.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "episode", "id": task["id"], "time": time.time(), "objective": physical,
+                                    "reward": reward, **serialize_trajectory(trajectory)}, default=str) + "\n")
+        return EpisodeGrade(reward, {"submission": self.submission_reward if g else 0.0})
 
     def _final_answer(self, trajectory: Trajectory) -> str | None:
         code = trajectory.info.get("_submitted_code")
@@ -336,6 +482,8 @@ class NkiKernelEnvironment(AsyncNativeToolUseEnvironment):
         g = trajectory.info.get("grade") or {}
         metrics[SOLVE_RATE_KEY] = 1.0 if g.get("correct") else 0.0  # the eval's success verdict: correct
         metrics["outcome/pct_physical_limit"] = float(g.get("pct_physical_limit") or 0.0) if g.get("correct") else 0.0
+        metrics["outcome/physical_objective"] = float(g.get("objective") or 0.0)  # the probe's checkpoint metric
+        metrics.update(trajectory.info.get("draft_metrics") or {})
         metrics["outcome/log2_speedup"] = math.log2(g["speedup"]) if g.get("speedup") else 0.0
         metrics["audit/throttle_edge"] = 1.0 if g.get("throttle_edge_audit") else 0.0
         metrics["audit/dma_transpose"] = 1.0 if g.get("dma_transpose_audit") else 0.0

@@ -217,11 +217,12 @@ def _static_plan(core, eng, r, c):
     blocks = [d for d in n.dma.get((core, eng), []) if d.get('id') == bid and (d.get('queue') or d.get('instance_name')) == q]
     if len(blocks) != 1: raise Refuse('dma.static_packets', f'c1 queue {q!r} block {bid}: {len(blocks)} descriptor lists')
     # the rt 2.27 rule was derived from copy / cast traces only: DMA-compute (fma) blocks take the general plan at either end
-    if _static_rt(c) == '2.27' and not any(d.get('op') == 'fma' for d in blocks[0].get('desc') or []): return _static_plan_227(blocks[0], q, c)
+    if _static_rt(c) == '2.27' and not any(d.get('op') in FN.DESC_REDUCE for d in blocks[0].get('desc') or []): return _static_plan_227(blocks[0], q, c)
     nb = 0; cap = c.val('dma.static_packets', 'cap'); ne = int(c.val('dma.static_packets', 'engines')); sizes = []
     for d in blocks[0].get('desc') or []:
-        if d.get('op') == 'fma':
-            # dma.compute_rmw (2zw-FIN, AVERAGED): the engine reads every source and writes the destination; 'bytes' = the
+        if d.get('op') in FN.DESC_REDUCE:
+            # dma.compute_rmw (2zw-FIN, AVERAGED; dma_compute fma and sendrecv_compute add / min / max alike): the engine reads
+            # every source and writes the destination; 'bytes' = the
             # bytes moved relative to a copy ((k + 1) / 2 for k sources), 'copy' = priced as one copy
             k = len(d.get('from_arr') or []); f = (k + 1) / 2 if c.val('dma.compute_rmw', 'mode') == 'bytes' else 1.0
             b = int(round(int(np.prod(d.get('to_sizes') or [0])) * f)); nb += b
@@ -360,7 +361,7 @@ def classify(core, eng, r, c):
         # (ctl.move: the measured NOP duration, brackets 13 / 32)
         return dict(kind='ctl', dur=c.val('ctl.move', 'dur'))
     if op == 0xa9:
-        if (r.raw[12] & 7) not in (1, 5): raise Refuse('ctl.compare_branch', f'condition {r.raw[12] & 7}: only the compiled conditional forms (IsLT / IsGE) are priced')
+        if (r.raw[12] & 7) not in (1, 3, 4, 5): raise Refuse('ctl.compare_branch', f'condition {r.raw[12] & 7}: only the compiled conditional forms (IsLT / IsEQ / IsNE / IsGE) are priced')
         return dict(kind='ctl', dur=c.val('ctl.compare_branch', 'cond'))
     if op == 0xb0:
         w = sum(bin(b).count('1') for b in bytes(r.raw[32:64]))
@@ -893,6 +894,14 @@ class Sim:
         tr['id'] = self.xfer_seq; self.xfer_seq += 1; tr['row'] = (eng, rec['row'].index)
         dm = rec['dma'][0] if rec['dma'] else None
         tr['hbm'] = dm.get('hbm', True) if dm is not None and path != 'static' else True     # unknown side: counted (as before)
+        # hbm.pair_share demand = the bytes crossing the HBM interface, per byte the packets carry: an HBM -> HBM copy reads
+        # and writes the stack (2), an fma with k HBM sources and an HBM destination k + 1 times its destination bytes
+        if dm is not None and path == 'static' and dm.get('hbm_bytes') is not None:
+            tr['hbm_f'] = dm['hbm_bytes'] / X['bytes'] if X['bytes'] else 0.0
+        elif dm is not None and dm.get('hbm_sides') is not None:
+            tr['hbm_f'] = float(dm['hbm_sides'])
+        else:
+            tr['hbm_f'] = 1.0
         tr['sbuf'] = dm.get('p0') is not None if dm is not None and path != 'static' else True   # an SBUF side (sbuf.dma_compute)
         if dm is None: raise Refuse('dma.timeline', 'd4 executed without a func transfer record')
         tr['sem'], tr['inc'] = dm['sem'], dm['inc']
@@ -988,7 +997,7 @@ class Sim:
             if job['i'] == 0: rd += job.get('lag', 0.0)
             if rd > t + 1e-9: nxt_ready = rd if nxt_ready is None else min(nxt_ready, rd); continue
             dur, nb = job['pk'][job['i']]
-            if job['tr'].get('hbm', True): dur = self.hbm_share(t, dur, nb, core)      # SBUF <-> SBUF moves never touch the stack
+            if job['tr'].get('hbm', True): dur = self.hbm_share(t, dur, nb * job['tr'].get('hbm_f', 1.0), core)   # SBUF <-> SBUF moves never touch the stack
             if job['tr'].get('sbuf', True): dur = self.sb_contend_dma(core, t, dur)
             if job['tr'].get('path') == 'sw' and nb > 4 and self.c.val('dma.contended_start', 'mode') == 'bound':
                 dur *= C.SPEC['dma.contended_start']['v']['sw_packet_scale']

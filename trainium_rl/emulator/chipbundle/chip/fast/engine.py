@@ -312,10 +312,7 @@ def h_02(m, ctx):
         raise NotModeled(opc, 'transpose', f"Matmul transpose {tr} vs its Ldweights transpose {w.get('tr')}: mixed-mode pair not sourced")
     if tr:
         if w['dt'] != dt: raise NotModeled(opc, 'dtype', 'transpose with stationary / moving dtypes differing')
-        mv = FN.to_f32(mov)
-        if mv.shape != (Kk, Kk) or not np.array_equal(mv, np.eye(Kk, dtype=np.float32)):
-            raise NotModeled(opc, 'transpose', f'transpose mode with a moving tile {mv.shape} that is not the {Kk} x {Kk} identity: result not sourced')
-        res = w['vals'].T
+        res = FN.transpose_select(w['vals'], FN.to_f32(mov), opc)      # = chip.func h_02
         odt = d
     else:
         S = FN.to_f32(w['vals'])
@@ -480,7 +477,7 @@ def h_c1(m, ctx):
             if nb != int(np.prod(t[4])) or nb % blk_b:
                 raise NotModeled('c1', 'desc.sizes', f'transpose: {nb} B vs to {int(np.prod(t[4]))} B, block {blk_b} B')
             plan.append(('T', s, t, ts[2], ts[3], E)); continue
-        if d.get('op') == 'fma':     # = chip.func.h_c1 (nki.isa.dma_compute static form: fp32 sum of the sources at scale 1)
+        if d.get('op') in FN.DESC_REDUCE:     # = chip.func.h_c1 (dma_compute fma; sendrecv_compute add / min / max)
             srcs = d.get('from_arr') or []
             if not (1 <= len(srcs) <= 16) or any(float(x.get('scale', 1)) != 1.0 for x in srcs):
                 raise NotModeled('c1', 'desc.fma', f'fma with {len(srcs)} sources / scales {[x.get("scale") for x in srcs]}: the doc allows 1-16 sources at scale 1.0')
@@ -491,9 +488,9 @@ def h_c1(m, ctx):
             n_el = int(np.prod(t[4])) // FN.npdt(sdt[d['to_dtype']], 'c1', 'to_dtype').itemsize
             if any(int(np.prod(x[4])) // FN.npdt(a, 'c1', 'from_dtype').itemsize != n_el for x, a in ss):
                 raise NotModeled('c1', 'desc.sizes', 'fma: element counts differ between sources and destination')
-            plan.append(('F', ss, t, sdt[d['to_dtype']])); continue
+            plan.append(('F', ss, t, sdt[d['to_dtype']], d['op'])); continue
         if d.get('op') not in ('copy', 'cast'):
-            raise NotModeled('c1', 'desc.op', f'static descriptor op {d.get("op")!r}: only copy / cast / fma are sourced')
+            raise NotModeled('c1', 'desc.op', f'static descriptor op {d.get("op")!r}: not in the documented set (copy / cast / fma / add / min / max / transpose)')
         s = FN._static_side(m, core, d, 'from'); t = FN._static_side(m, core, d, 'to')
         sdt = {'float32': 10, 'bfloat16': 6, 'int32': 8, 'uint32': 9, 'float16': 7, 'int8': 2, 'uint8': 3, 'int16': 4, 'uint16': 5}
         a, b = sdt.get(d.get('from_dtype')), sdt.get(d.get('to_dtype'))
@@ -517,12 +514,8 @@ def h_c1(m, ctx):
     def fn():
         for p_ in plan:
             if p_[0] == 'F':
-                acc = None
-                for (x, a) in p_[1]:
-                    v = FN.to_f32(np.frombuffer(np.ascontiguousarray(_side_read(m, core, (x[0], x[1], x[2], x[3], x[4], 1), 'c1 fma from')).tobytes(), FN.npdt(a, 'c1', 'from_dtype')))
-                    acc = v.astype(np.float32) if acc is None else (acc + v).astype(np.float32)
-                t = p_[2]; dt = FN.npdt(p_[3], 'c1', 'to_dtype')
-                _side_write(m, core, (t[0], t[1], t[2], t[3], t[4], 1), np.ascontiguousarray(FN.from_f32(acc, dt)).view(np.uint8), 'c1 fma to')
+                t, out = FN.desc_reduce(m, core, p_, _side_read)
+                _side_write(m, core, (t[0], t[1], t[2], t[3], t[4], 1), out, f'c1 {p_[4]} to')
                 continue
             s, t = p_[1], p_[2]
             data = _side_read(m, s[1] if s[0] == 'chip' and s[1] is not None else core, (s[0], s[1], s[2], s[3], s[4], 1), 'c1 from')
@@ -533,6 +526,7 @@ def h_c1(m, ctx):
                 data = FN.dma_convert(np.ascontiguousarray(data).view(np.uint8), p_[3], p_[4], 'c1')
             _side_write(m, t[1] if t[0] == 'chip' and t[1] is not None else core, (t[0], t[1], t[2], t[3], t[4], 1), data, 'c1 to')
     FN.enqueue(m, ctx, (core.name, q), sem, 16, fn)
+    if m._rec is not None: m._rec['dma'][-1]['hbm_bytes'] = FN.static_hbm_bytes(plan)     # = chip.func.h_c1
 
 
 HANDLERS = {op: RB.get(h.__name__, h) for op, h in FN.HANDLERS.items()}     # the reference handlers, re-bound

@@ -233,7 +233,7 @@ class FastHB:
                            inc['slack'], rel, out_s, out_l)
         return out_s, out_l[:o].copy()
 
-    def analyze(self, max_iter=64):
+    def analyze(self, max_iter=512):
         """least fixpoint exactly as chip/func.py HB.analyze: start with no semaphore edges, re-derive the guaranteed
         edges from each pass's clocks until no edge changes; then the checking pass (accesses in log order)."""
         E = self._encode(); nw = len(self._waits)
