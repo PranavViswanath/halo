@@ -38,7 +38,7 @@ best-of-draft, chip 812ab21d, vLLM serving. Training seed 1234.
 | Held-out b3 (MLA) family, pass@1 | 0.0494 | 0.2113 |
 | Eval tasks where it beats the AWS NKI Library kernel (of 48 timed) | 0 | 1 |
 
-The trained model beats AWS's expert kernel on b2-gptoss_tp8_B8_S4096 (gpt-oss MoE), at up to 1.14x the expert's speed.
+The trained model beats AWS's expert kernel on b2-gptoss_tp8_B8_S4096 (gpt-oss decode attention over the KV cache), at up to 1.14x the expert's speed.
 Returning the starting kernel unchanged would score 0.145.
 
 ## How to reproduce
